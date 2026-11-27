@@ -12,10 +12,10 @@ single Lua script, so job claiming and completion are atomic by construction.
 
 ## Status
 
-Enqueue and consumption work today. `Worker.Run` claims up to `Concurrency`
-jobs at a time, renews their leases while the handler runs, and records
-completion. Retries, expired-lease recovery and dead-lettering are not
-implemented yet.
+Enqueue and consumption work today. `Worker.Run` keeps up to `Concurrency`
+jobs in flight, renews their leases while the handler runs, and records
+completion. A handler failure is retried up to the job's `MaxRetries`, then
+dead-lettered. Expired-lease recovery is not implemented yet.
 
 ## Requirements
 
@@ -74,8 +74,11 @@ return worker.Run(ctx) // blocks until ctx is cancelled
 a slow job never idles the other slots. When nothing is pending it blocks on the
 queue's notification list.
 
-A job whose handler fails stays in `running` until its lease expires; retries
-are not implemented yet.
+A job whose handler fails is requeued and counted against `MaxRetries`, which is
+the number of retries after the first attempt; `0` disables retries. Each claim
+increments `attempts`. Once a run exhausts the budget, the job moves to `dead`
+with `status=dead`. A job abandoned by a crashed worker stays in `running` until
+its lease expires; expired-lease recovery is not implemented yet.
 
 ## Redis keys
 
@@ -90,7 +93,8 @@ touch several keys atomically.
 | `running` | list | Job IDs held by a worker. |
 | `leases` | sorted set | Job ID → lease expiry in milliseconds. |
 | `completed` | list | Job IDs that finished successfully. |
-| `job:<id>` | hash | Job fields: description, worker, fencing token, attempts, retries. |
+| `dead` | list | Job IDs that exhausted their retries. |
+| `job:<id>` | hash | Job fields: description, worker, fencing token, attempts, retries, status. |
 | `idempotency:<key>` | string | Idempotency key → job ID. |
 
 The layout is an implementation detail, not a stable contract.
@@ -110,9 +114,8 @@ CGO_ENABLED=1 go test -race ./...
 
 ## Roadmap
 
-- Expired-lease recovery: requeue up to `MaxRetries`, then dead-letter.
-- Failure and acknowledgement semantics.
-- Cleanup for completed jobs and the `completed` list.
+- Expired-lease recovery for jobs left behind by crashed workers.
+- Cleanup for completed and dead-lettered jobs.
 - Tests for claim, heartbeat, completion, lease expiry and concurrent workers.
 
 ## License
