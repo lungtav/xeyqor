@@ -41,6 +41,7 @@ var claimScript = redis.NewScript(
 
 	local job_key = job_prefix .. "job:" .. job_id
 	local fencing_token = redis.call("HINCRBY", job_key, "fencing_token", 1)
+	redis.call("HINCRBY", job_key, "attempts", 1)
 	redis.call("HSET", job_key, "worker_id", worker_id)
 
 	return {job_id, fencing_token}
