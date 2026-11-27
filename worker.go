@@ -131,6 +131,63 @@ var completeScript = redis.NewScript(
 	redis.call("HSET", job, "status", "completed", "completed_at", milliseconds)
 	return 1`)
 
+var retryScript = redis.NewScript(
+	`local running = KEYS[1]
+	local leases = KEYS[2]
+	local pending = KEYS[3]
+	local notifications = KEYS[4]
+	local dead = KEYS[5]
+	local job_key = KEYS[6]
+
+	local job_id = ARGV[1]
+	local worker_id = ARGV[2]
+	local fencing_token = tonumber(ARGV[3])
+
+	if redis.call("HGET", job_key, "worker_id") ~= worker_id then
+		return 0
+	end
+
+	local stored_token = tonumber(redis.call("HGET", job_key, "fencing_token"))
+	if not stored_token or stored_token ~= fencing_token then
+		return 0
+	end
+
+	if redis.call("LPOS", running, job_id) == false then
+		return 0
+	end
+
+	local lease_expiry = redis.call("ZSCORE", leases, job_id)
+	if not lease_expiry then
+		return 0
+	end
+
+	local t = redis.call("TIME")
+	local milliseconds = (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
+	if tonumber(lease_expiry) <= milliseconds then
+		return 0
+	end
+
+	if redis.call("LREM", running, 1, job_id) ~= 1 then
+		return 0
+	end
+
+	redis.call("ZREM", leases, job_id)
+
+	-- attempts is incremented when a job is claimed, so it already counts this run.
+	local attempts = tonumber(redis.call("HGET", job_key, "attempts")) or 0
+	local max_retries = tonumber(redis.call("HGET", job_key, "max_retries")) or 0
+
+	if attempts > max_retries then
+		redis.call("RPUSH", dead, job_id)
+		redis.call("HSET", job_key, "status", "dead", "worker_id", "")
+		return 2
+	end
+
+	redis.call("LPUSH", pending, job_id)
+	redis.call("LPUSH", notifications, job_id)
+	redis.call("HSET", job_key, "worker_id", "")
+	return 1`)
+
 type Worker struct {
 	Name        string // must match the name of the queue its listening to
 	Concurrency int64  // how many jobs process runs at the same time
@@ -317,6 +374,42 @@ func (w *Worker) complete(ctx context.Context, jobID, workerID string, fencingTo
 	return nil
 }
 
+func (w *Worker) retry(ctx context.Context, job Job) error {
+	if job.ID == "" {
+		return errors.New("xeyqor: job ID is required")
+	}
+	if job.WorkerID == "" {
+		return errors.New("xeyqor: job has no worker ID")
+	}
+	if job.FencingToken <= 0 {
+		return errors.New("xeyqor: job has an invalid fencing token")
+	}
+
+	prefix := "xeyqor:{" + w.Name + "}:"
+	keys := []string{
+		prefix + "running",
+		prefix + "leases",
+		prefix + "pending",
+		prefix + "notifications",
+		prefix + "dead",
+		prefix + "job:" + job.ID,
+	}
+
+	count, err := retryScript.Run(ctx, w.Redis, keys, job.ID, job.WorkerID, job.FencingToken).Int64()
+	if err != nil {
+		return err
+	}
+
+	switch count {
+	case 0:
+		return errors.New("xeyqor: job retry rejected: ownership or lease validation failed")
+	case 1, 2:
+		return nil
+	default:
+		return fmt.Errorf("xeyqor: unexpected retry result: %d", count)
+	}
+}
+
 func (w *Worker) process(ctx context.Context, job Job) error {
 	if w.Handler == nil {
 		return errors.New("xeyqor: worker handler is required")
@@ -377,7 +470,15 @@ func (w *Worker) process(ctx context.Context, job Job) error {
 		<-heartbeatDone
 
 		if handlerErr != nil {
-			return fmt.Errorf("xeyqor: handler failed: %w", handlerErr)
+			err := fmt.Errorf("xeyqor: handler failed: %w", handlerErr)
+			// Only a real handler failure is retryable. A cancelled handler means
+			// shutdown; the job stays in running for lease recovery.
+			if ctx.Err() == nil {
+				if retryErr := w.retry(ctx, job); retryErr != nil {
+					err = errors.Join(err, fmt.Errorf("xeyqor: retry job: %w", retryErr))
+				}
+			}
+			return err
 		}
 	}
 
