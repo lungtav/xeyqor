@@ -13,9 +13,10 @@ single Lua script, so job claiming and completion are atomic by construction.
 ## Status
 
 Enqueue and consumption work today. `Worker.Run` keeps up to `Concurrency`
-jobs in flight, renews their leases while the handler runs, and records
-completion. A handler failure is retried up to the job's `MaxRetries`, then
-dead-lettered. Expired-lease recovery is not implemented yet.
+jobs in flight, renews their leases until the outcome is recorded, and records
+completion. A handler failure or panic is retried up to the job's
+`MaxRetries`, then dead-lettered. Expired-lease recovery is not implemented
+yet.
 
 ## Requirements
 
@@ -72,13 +73,19 @@ return worker.Run(ctx) // blocks until ctx is cancelled
 `Concurrency` defaults to 1 and `Handler` is required. `Run` keeps up to
 `Concurrency` jobs in flight and claims the next job as soon as one finishes, so
 a slow job never idles the other slots. When nothing is pending it blocks on the
-queue's notification list.
+queue's notification list in one-second waits, so cancellation is noticed
+promptly.
 
-A job whose handler fails is requeued and counted against `MaxRetries`, which is
-the number of retries after the first attempt; `0` disables retries. Each claim
-increments `attempts`. Once a run exhausts the budget, the job moves to `dead`
-with `status=dead`. A job abandoned by a crashed worker stays in `running` until
-its lease expires; expired-lease recovery is not implemented yet.
+A job whose handler fails or panics is requeued and counted against
+`MaxRetries`, which is the number of retries after the first attempt; `0`
+disables retries. Each claim increments `attempts`, so a job is delivered at
+most `MaxRetries + 1` times. Once a run exhausts the budget, the job moves to
+`dead` with `status=dead`.
+
+On graceful shutdown an in-flight job is returned to `pending` and its attempt
+is refunded, so a deploy does not consume the retry budget. A job abandoned by
+a crashed worker stays in `running` until its lease expires; expired-lease
+recovery is not implemented yet.
 
 ## Redis keys
 

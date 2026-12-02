@@ -16,7 +16,7 @@ type Job struct {
 	WorkerID       string `redis:"worker_id"`
 	Description    string `redis:"description"`
 	FencingToken   int64  `redis:"fencing_token"`
-	MaxRetries     int64  `redis:"max_retries"`
+	MaxRetries     int64  `redis:"max_retries"` //maximum additional executions allowed after the initial execution.
 	Attempts       int64  `redis:"attempts"`
 	IdempotencyKey string `redis:"idempotency_key"`
 }
