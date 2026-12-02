@@ -3,6 +3,7 @@ package xeyqor
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -258,7 +259,7 @@ func TestProcessRetriesFailedHandler(t *testing.T) {
 	}
 }
 
-func TestProcessDoesNotRetryOnShutdown(t *testing.T) {
+func TestProcessReleasesJobOnShutdown(t *testing.T) {
 	started := make(chan struct{})
 	w, rdb, _ := newRetryTestWorker(t, func(ctx context.Context, _ Job) error {
 		close(started)
@@ -278,10 +279,151 @@ func TestProcessDoesNotRetryOnShutdown(t *testing.T) {
 		t.Fatal("process returned nil after shutdown")
 	}
 
-	if pending := list(t, rdb, "pending"); len(pending) != 0 {
-		t.Fatalf("pending = %v, want empty", pending)
+	if pending := list(t, rdb, "pending"); len(pending) != 1 || pending[0] != job.ID {
+		t.Fatalf("pending = %v, want [%s]", pending, job.ID)
 	}
-	if running := list(t, rdb, "running"); len(running) != 1 || running[0] != job.ID {
-		t.Fatalf("running = %v, want [%s]", running, job.ID)
+	if running := list(t, rdb, "running"); len(running) != 0 {
+		t.Fatalf("running = %v, want empty", running)
+	}
+
+	leases, err := rdb.ZCard(t.Context(), testPrefix+"leases").Result()
+	if err != nil {
+		t.Fatalf("count leases: %v", err)
+	}
+	if leases != 0 {
+		t.Fatalf("leases = %d, want 0", leases)
+	}
+
+	hash := jobHash(t, rdb, job.ID)
+	if hash["attempts"] != "0" {
+		t.Fatalf("attempts = %q, want 0 (refunded)", hash["attempts"])
+	}
+	if hash["worker_id"] != "" {
+		t.Fatalf("worker_id = %q, want empty", hash["worker_id"])
+	}
+}
+
+func TestReleaseRefundsAttempt(t *testing.T) {
+	w, rdb, _ := newRetryTestWorker(t, nil)
+	ctx := t.Context()
+	job := enqueueAndClaim(t, w, rdb, 2)
+
+	if job.Attempts != 1 {
+		t.Fatalf("attempts after claim = %d, want 1", job.Attempts)
+	}
+
+	if err := w.release(ctx, job); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+
+	if pending := list(t, rdb, "pending"); len(pending) != 1 || pending[0] != job.ID {
+		t.Fatalf("pending = %v, want [%s]", pending, job.ID)
+	}
+	if running := list(t, rdb, "running"); len(running) != 0 {
+		t.Fatalf("running = %v, want empty", running)
+	}
+
+	hash := jobHash(t, rdb, job.ID)
+	if hash["attempts"] != "0" {
+		t.Fatalf("attempts = %q, want 0", hash["attempts"])
+	}
+
+	// A second release must not refund twice or requeue twice.
+	if err := w.release(ctx, job); err == nil {
+		t.Fatal("second release succeeded")
+	}
+	if pending := list(t, rdb, "pending"); len(pending) != 1 {
+		t.Fatalf("pending = %v, want one entry", pending)
+	}
+
+	again, err := w.claim(ctx, "worker-1")
+	if err != nil {
+		t.Fatalf("re-claim: %v", err)
+	}
+	if again.Attempts != 1 {
+		t.Fatalf("attempts after re-claim = %d, want 1", again.Attempts)
+	}
+}
+
+func TestProcessRecoversHandlerPanic(t *testing.T) {
+	w, rdb, _ := newRetryTestWorker(t, func(context.Context, Job) error {
+		panic("boom")
+	})
+	ctx := t.Context()
+	job := enqueueAndClaim(t, w, rdb, 2)
+
+	err := w.process(ctx, job)
+	if err == nil {
+		t.Fatal("process returned nil after a panicking handler")
+	}
+	if !strings.Contains(err.Error(), "panicked") {
+		t.Fatalf("process error = %v, want it to mention the panic", err)
+	}
+
+	if pending := list(t, rdb, "pending"); len(pending) != 1 || pending[0] != job.ID {
+		t.Fatalf("pending = %v, want [%s]", pending, job.ID)
+	}
+	if running := list(t, rdb, "running"); len(running) != 0 {
+		t.Fatalf("running = %v, want empty", running)
+	}
+
+	// A panic is a real failure, so the attempt is not refunded.
+	if hash := jobHash(t, rdb, job.ID); hash["attempts"] != "1" {
+		t.Fatalf("attempts = %q, want 1", hash["attempts"])
+	}
+}
+
+func TestProcessCompletesHandlerSuccessDuringShutdown(t *testing.T) {
+	w, rdb, _ := newRetryTestWorker(t, nil)
+	ctx := t.Context()
+
+	// With an already cancelled context the heartbeat and the handler are
+	// ready together, so select picks a branch at random. A success must be
+	// recorded whichever branch wins.
+	for i := range 20 {
+		job := enqueueAndClaim(t, w, rdb, 0)
+
+		runCtx, cancel := context.WithCancel(ctx)
+		cancel()
+
+		if err := w.process(runCtx, job); err != nil {
+			t.Fatalf("iteration %d: process: %v", i, err)
+		}
+	}
+
+	if completed := list(t, rdb, "completed"); len(completed) != 20 {
+		t.Fatalf("completed = %d jobs, want 20", len(completed))
+	}
+}
+
+func TestClaimStopsOnCancel(t *testing.T) {
+	w, _, _ := newRetryTestWorker(t, nil)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if _, err := w.claim(ctx, "worker-1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("claim error = %v, want context.Canceled", err)
+	}
+}
+
+func TestRunStopsWhenIdle(t *testing.T) {
+	w, _, _ := newRetryTestWorker(t, nil)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+
+	// Let Run reach the blocking read on the notification list.
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run returned %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop after cancellation")
 	}
 }
