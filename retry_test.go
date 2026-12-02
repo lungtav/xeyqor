@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -324,6 +325,69 @@ func TestProcessRetriesFailedHandler(t *testing.T) {
 	completed := list(t, rdb, "completed")
 	if len(completed) != 1 || completed[0] != job.ID {
 		t.Fatalf("completed = %v, want [%s]", completed, job.ID)
+	}
+}
+
+func TestRunRetriesFailedJob(t *testing.T) {
+	var calls atomic.Int64
+	succeeded := make(chan struct{}, 1)
+
+	w, rdb, _ := newRetryTestWorker(t, func(context.Context, Job) error {
+		if calls.Add(1) == 1 {
+			return errors.New("boom")
+		}
+		succeeded <- struct{}{}
+		return nil
+	})
+
+	queue, err := NewQueue(t.Context(), QueueConfig{Name: "emails", Redis: rdb})
+	if err != nil {
+		t.Fatalf("new queue: %v", err)
+	}
+	jobID, err := queue.Add(t.Context(), Job{Description: "email:send", MaxRetries: 1})
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+
+	select {
+	case <-succeeded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not retry the failed job")
+	}
+
+	// The handler returns before completion is recorded, so wait for it.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		completed := list(t, rdb, "completed")
+		if len(completed) == 1 && completed[0] == jobID {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("completed = %v, want [%s]", completed, jobID)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("handler calls = %d, want 2", got)
+	}
+	hash := jobHash(t, rdb, jobID)
+	if hash["attempts"] != "2" {
+		t.Fatalf("attempts = %q, want 2", hash["attempts"])
+	}
+	if hash["status"] != "completed" {
+		t.Fatalf("status = %q, want completed", hash["status"])
+	}
+
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run returned %v, want context.Canceled", err)
 	}
 }
 
