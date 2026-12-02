@@ -355,6 +355,24 @@ func TestReleaseRefundsAttempt(t *testing.T) {
 	}
 }
 
+func TestReleaseRejectsExpiredLease(t *testing.T) {
+	w, rdb, mr := newRetryTestWorker(t, nil)
+	ctx := t.Context()
+	job := enqueueAndClaim(t, w, rdb, 2)
+
+	mr.SetTime(time.Now().Add(time.Minute))
+
+	if err := w.release(ctx, job); err == nil {
+		t.Fatal("release with an expired lease succeeded")
+	}
+	if running := list(t, rdb, "running"); len(running) != 1 || running[0] != job.ID {
+		t.Fatalf("running = %v, want [%s]", running, job.ID)
+	}
+	if hash := jobHash(t, rdb, job.ID); hash["attempts"] != "1" {
+		t.Fatalf("attempts = %q, want 1 (not refunded)", hash["attempts"])
+	}
+}
+
 func TestProcessRecoversHandlerPanic(t *testing.T) {
 	w, rdb, _ := newRetryTestWorker(t, func(context.Context, Job) error {
 		panic("boom")

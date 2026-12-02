@@ -337,6 +337,17 @@ var releaseScript = redis.NewScript(
 		return 0
 	end
 
+	local lease_expiry = redis.call("ZSCORE", leases, job_id)
+	if not lease_expiry then
+		return 0
+	end
+
+	local t = redis.call("TIME")
+	local milliseconds = (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
+	if tonumber(lease_expiry) <= milliseconds then
+		return 0
+	end
+
 	if redis.call("LREM", running, 1, job_id) ~= 1 then
 		return 0
 	end
