@@ -132,6 +132,9 @@ const (
 	defaultReapBatchSize = 1000
 	// promoteBatchSize caps how many due retries move to pending per tick.
 	promoteBatchSize = 1000
+	// retentionBatchSize caps how many completed or dead jobs one worker
+	// removes per sweep.
+	retentionBatchSize = 1000
 )
 
 var claimScript = redis.NewScript(
@@ -469,6 +472,48 @@ var promoteScript = redis.NewScript(
 
 	return moved`)
 
+var cleanupScript = redis.NewScript(
+	`local list = KEYS[1]
+	local job_prefix = ARGV[1]
+	local timestamp_field = ARGV[2]
+	local retention_ms = tonumber(ARGV[3])
+	local limit = tonumber(ARGV[4])
+
+	local t = redis.call("TIME")
+	local now = (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
+	local cutoff = now - retention_ms
+
+	local removed = 0
+	while removed < limit do
+		-- Completed and dead jobs are pushed with RPUSH, so the oldest is at 0.
+		local job_id = redis.call("LINDEX", list, 0)
+		if not job_id then
+			break
+		end
+
+		local job_key = job_prefix .. "job:" .. job_id
+		local timestamp = tonumber(redis.call("HGET", job_key, timestamp_field))
+		-- A missing timestamp means the record predates the field; since it is
+		-- at the old end of the list, treat it as expired so it cannot block
+		-- the sweep forever.
+		if timestamp and timestamp > cutoff then
+			break
+		end
+
+		redis.call("LPOP", list)
+
+		-- The job record is gone, so the idempotency reservation must go with
+		-- it. Otherwise a fresh job with the same key resolves to a missing ID.
+		local idempotency_key = redis.call("HGET", job_key, "idempotency_key")
+		if idempotency_key and idempotency_key ~= "" then
+			redis.call("DEL", job_prefix .. "idempotency:" .. idempotency_key)
+		end
+		redis.call("DEL", job_key)
+		removed = removed + 1
+	end
+
+	return removed`)
+
 type Worker struct {
 	Name          string // must match the name of the queue its listening to
 	Concurrency   int64  // how many jobs process runs at the same time
@@ -478,6 +523,10 @@ type Worker struct {
 	Retry         RetryPolicy   // optional backoff for failed jobs
 	ReapInterval  time.Duration // how often expired leases are recovered; 0 = 10s
 	ReapBatchSize int           // max expired jobs recovered per tick; 0 = 1000
+	// CompletedRetention and DeadRetention bound how long finished jobs are
+	// kept. 0, the default, retains them forever.
+	CompletedRetention time.Duration
+	DeadRetention      time.Duration
 }
 
 type WorkerConfig struct {
@@ -489,6 +538,10 @@ type WorkerConfig struct {
 	Retry         RetryPolicy   // optional backoff for failed jobs
 	ReapInterval  time.Duration // how often expired leases are recovered; 0 = 10s
 	ReapBatchSize int           // max expired jobs recovered per tick; 0 = 1000
+	// CompletedRetention and DeadRetention bound how long finished jobs are
+	// kept. 0, the default, retains them forever.
+	CompletedRetention time.Duration
+	DeadRetention      time.Duration
 }
 
 func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
@@ -523,6 +576,14 @@ func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 		return nil, fmt.Errorf("xeyqor: reap batch size must not be negative: %d", cfg.ReapBatchSize)
 	}
 
+	if cfg.CompletedRetention < 0 {
+		return nil, fmt.Errorf("xeyqor: completed retention must not be negative: %s", cfg.CompletedRetention)
+	}
+
+	if cfg.DeadRetention < 0 {
+		return nil, fmt.Errorf("xeyqor: dead retention must not be negative: %s", cfg.DeadRetention)
+	}
+
 	if err := cfg.Retry.validate(); err != nil {
 		return nil, err
 	}
@@ -533,14 +594,16 @@ func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 	}
 
 	worker := &Worker{
-		Name:          cfg.Name,
-		Concurrency:   cfg.Concurrency,
-		Redis:         cfg.Redis,
-		Handler:       cfg.Handler,
-		OnError:       cfg.OnError,
-		Retry:         cfg.Retry,
-		ReapInterval:  cfg.ReapInterval,
-		ReapBatchSize: cfg.ReapBatchSize,
+		Name:               cfg.Name,
+		Concurrency:        cfg.Concurrency,
+		Redis:              cfg.Redis,
+		Handler:            cfg.Handler,
+		OnError:            cfg.OnError,
+		Retry:              cfg.Retry,
+		ReapInterval:       cfg.ReapInterval,
+		ReapBatchSize:      cfg.ReapBatchSize,
+		CompletedRetention: cfg.CompletedRetention,
+		DeadRetention:      cfg.DeadRetention,
 	}
 
 	return worker, nil
@@ -779,6 +842,9 @@ func (w *Worker) maintenanceLoop(ctx context.Context, reapInterval, promoteInter
 			if _, err := w.promoteOnce(ctx); err != nil && ctx.Err() == nil {
 				w.report(err)
 			}
+			if err := w.cleanupOnce(ctx); err != nil && ctx.Err() == nil {
+				w.report(err)
+			}
 		}
 	}
 }
@@ -793,6 +859,36 @@ func (w *Worker) promoteOnce(ctx context.Context) (int64, error) {
 		return 0, &ReaperError{Err: fmt.Errorf("promote retries: %w", err)}
 	}
 	return moved, nil
+}
+
+// cleanupOnce removes at most retentionBatchSize finished jobs that are past
+// their configured retention window. A zero window retains everything, so a
+// worker with no retention configured never deletes a job.
+func (w *Worker) cleanupOnce(ctx context.Context) error {
+	prefix := "xeyqor:{" + w.Name + "}:"
+
+	var errs []error
+	if w.CompletedRetention > 0 {
+		if err := w.cleanupList(ctx, prefix, "completed", "completed_at", w.CompletedRetention); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if w.DeadRetention > 0 {
+		if err := w.cleanupList(ctx, prefix, "dead", "dead_at", w.DeadRetention); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (w *Worker) cleanupList(ctx context.Context, prefix, list, timestampField string, retention time.Duration) error {
+	keys := []string{prefix + list}
+
+	_, err := cleanupScript.Run(ctx, w.Redis, keys, prefix, timestampField, retention.Milliseconds(), retentionBatchSize).Int64()
+	if err != nil {
+		return &ReaperError{Err: fmt.Errorf("cleanup %s: %w", list, err)}
+	}
+	return nil
 }
 
 // reapOnce recovers at most ReapBatchSize expired leases. A lease that is
@@ -1004,6 +1100,12 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 	if w.ReapBatchSize < 0 {
 		return fmt.Errorf("xeyqor: reap batch size must not be negative: %d", w.ReapBatchSize)
+	}
+	if w.CompletedRetention < 0 {
+		return fmt.Errorf("xeyqor: completed retention must not be negative: %s", w.CompletedRetention)
+	}
+	if w.DeadRetention < 0 {
+		return fmt.Errorf("xeyqor: dead retention must not be negative: %s", w.DeadRetention)
 	}
 	if err := w.Retry.validate(); err != nil {
 		return err

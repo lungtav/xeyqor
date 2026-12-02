@@ -70,6 +70,9 @@ worker, err := xeyqor.NewWorker(ctx, xeyqor.WorkerConfig{
 		BaseDelayMs: 500,
 		MaxDelayMs:  60_000,
 	},
+	// Optional. Zero, the default, keeps finished jobs forever.
+	CompletedRetention: 24 * time.Hour,
+	DeadRetention:      7 * 24 * time.Hour,
 	Handler: func(ctx context.Context, job xeyqor.Job) error {
 		return sendEmail(ctx, job.Description)
 	},
@@ -107,6 +110,16 @@ job.
 `Job.Status` mirrors the job hash: `pending`, `running`, `completed`, or `dead`.
 A completed job also carries `CompletedAt`, and a dead-lettered one carries
 `DeadAt`, both in Unix milliseconds.
+
+Completed and dead jobs are kept forever by default. Set `CompletedRetention`
+or `DeadRetention` to prune them: on each maintenance tick, jobs older than the
+window are removed from the list and their job hash and idempotency key are
+deleted. The sweep reads Redis `TIME` and stops at the first job that is still
+inside the window, so a worker's own clock never decides what is removed. It
+works from the running configuration rather than a TTL written at completion,
+so removing the setting (from every worker on the queue) stops further pruning;
+it cannot restore jobs already removed. Retention is queue-wide, so configure
+the same window on every worker.
 
 On graceful shutdown an in-flight job is returned to `pending` and its attempt
 is refunded, so a deploy does not consume the retry budget. A job abandoned by a
@@ -158,7 +171,6 @@ CGO_ENABLED=1 go test -race ./...
 
 ## Roadmap
 
-- Cleanup for completed and dead-lettered jobs.
 - Tests for claim, heartbeat, completion, lease expiry and concurrent workers.
 
 ## License

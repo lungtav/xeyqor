@@ -55,6 +55,15 @@ func TestNewWorker(t *testing.T) {
 			name: "negative reap batch size", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, ReapBatchSize: -1}, concurrencyWanted: 0, wantErr: true,
 		},
 		{
+			name: "negative completed retention", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, CompletedRetention: -time.Second}, concurrencyWanted: 0, wantErr: true,
+		},
+		{
+			name: "negative dead retention", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, DeadRetention: -time.Second}, concurrencyWanted: 0, wantErr: true,
+		},
+		{
+			name: "configured retention", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, CompletedRetention: time.Hour, DeadRetention: 24 * time.Hour}, concurrencyWanted: 1, wantErr: false,
+		},
+		{
 			name: "unknown backoff type", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, Retry: xeyqor.RetryPolicy{Backoff: "warp"}}, concurrencyWanted: 0, wantErr: true,
 		},
 		{
