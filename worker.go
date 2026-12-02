@@ -13,6 +13,18 @@ import (
 
 type Handler func(ctx context.Context, job Job) error
 
+
+type JobError struct {
+	JobID string
+	Err   error
+}
+
+func (e *JobError) Error() string {
+	return "xeyqor: job " + e.JobID + ": " + e.Err.Error()
+}
+
+func (e *JobError) Unwrap() error { return e.Err }
+
 const (
 	leaseDuration        = 30 * time.Second
 	leaseRenewalDuration = 10 * time.Second
@@ -234,6 +246,7 @@ type Worker struct {
 	Name        string // must match the name of the queue its listening to
 	Concurrency int64  // how many jobs process runs at the same time
 	Handler     Handler
+	OnError     func(error) // optional; receives job failures; must not block
 	Redis       redis.UniversalClient
 }
 
@@ -242,6 +255,7 @@ type WorkerConfig struct {
 	Concurrency int64
 	Redis       redis.UniversalClient
 	Handler     Handler
+	OnError     func(error) // optional; receives job failures; must not block
 }
 
 func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
@@ -278,6 +292,7 @@ func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 		Concurrency: cfg.Concurrency,
 		Redis:       cfg.Redis,
 		Handler:     cfg.Handler,
+		OnError:     cfg.OnError,
 	}
 
 	return worker, nil
@@ -582,10 +597,12 @@ func (w *Worker) process(ctx context.Context, job Job) error {
 	// in running until the lease expires, and refund the attempt: we aborted
 	// the run, the job did not fail.
 	if ctx.Err() != nil {
-		if releaseErr := w.release(context.WithoutCancel(ctx), job); releaseErr != nil {
-			err = errors.Join(err, fmt.Errorf("xeyqor: release job: %w", releaseErr))
+		releaseErr := w.release(context.WithoutCancel(ctx), job)
+		if releaseErr != nil {
+			return errors.Join(err, fmt.Errorf("xeyqor: release job: %w", releaseErr))
 		}
-		return err
+		// The job went back to pending cleanly, so there is nothing to report.
+		return nil
 	}
 
 	// The heartbeat failing no longer means the job is lost: retry revalidates
@@ -597,6 +614,14 @@ func (w *Worker) process(ctx context.Context, job Job) error {
 		err = errors.Join(err, fmt.Errorf("xeyqor: retry job: %w", retryErr))
 	}
 	return err
+}
+
+// report hands a job failure to OnError. Run's own return value stays reserved
+// for worker-level failures.
+func (w *Worker) report(err error) {
+	if w.OnError != nil {
+		w.OnError(err)
+	}
 }
 
 func (w *Worker) Run(ctx context.Context) error {
@@ -637,7 +662,9 @@ func (w *Worker) Run(ctx context.Context) error {
 			defer wg.Done()
 			defer func() { <-semaphore }()
 
-			_ = w.process(ctx, job)
+			if err := w.process(ctx, job); err != nil {
+				w.report(&JobError{JobID: job.ID, Err: err})
+			}
 		}(job)
 	}
 }
