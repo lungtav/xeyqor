@@ -16,6 +16,10 @@ type Handler func(ctx context.Context, job Job) error
 const (
 	leaseDuration        = 30 * time.Second
 	leaseRenewalDuration = 10 * time.Second
+	// claimWait bounds how long a claim blocks on the notification list.
+	// go-redis does not interrupt a blocking read when ctx is cancelled, so a
+	// zero timeout would keep Run from stopping while the queue is idle.
+	claimWait = time.Second
 )
 
 var claimScript = redis.NewScript(
@@ -243,6 +247,10 @@ func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 
 func (w *Worker) claim(ctx context.Context, workerID string) (Job, error) {
 	for {
+		if err := ctx.Err(); err != nil {
+			return Job{}, err
+		}
+
 		job, ok, err := w.tryClaim(ctx, workerID)
 		if err != nil {
 			return Job{}, err
@@ -251,7 +259,10 @@ func (w *Worker) claim(ctx context.Context, workerID string) (Job, error) {
 			return job, nil
 		}
 
-		if _, err := w.Redis.BLPop(ctx, 0, "xeyqor:{"+w.Name+"}:notifications").Result(); err != nil {
+		// A timeout expiry is not an error: it only means no job arrived, so
+		// the loop checks ctx and tries to claim again.
+		_, err = w.Redis.BLPop(ctx, claimWait, "xeyqor:{"+w.Name+"}:notifications").Result()
+		if err != nil && !errors.Is(err, redis.Nil) {
 			return Job{}, err
 		}
 	}
