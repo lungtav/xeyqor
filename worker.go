@@ -192,6 +192,44 @@ var retryScript = redis.NewScript(
 	redis.call("HSET", job_key, "worker_id", "")
 	return 1`)
 
+var releaseScript = redis.NewScript(
+	`local running = KEYS[1]
+	local leases = KEYS[2]
+	local pending = KEYS[3]
+	local notifications = KEYS[4]
+	local job_key = KEYS[5]
+
+	local job_id = ARGV[1]
+	local worker_id = ARGV[2]
+	local fencing_token = tonumber(ARGV[3])
+
+	if redis.call("HGET", job_key, "worker_id") ~= worker_id then
+		return 0
+	end
+
+	local stored_token = tonumber(redis.call("HGET", job_key, "fencing_token"))
+	if not stored_token or stored_token ~= fencing_token then
+		return 0
+	end
+
+	if redis.call("LREM", running, 1, job_id) ~= 1 then
+		return 0
+	end
+
+	redis.call("ZREM", leases, job_id)
+
+	-- The run was aborted by shutdown, not failed by the job, so give the
+	-- attempt back. The counter never goes below zero.
+	local attempts = tonumber(redis.call("HGET", job_key, "attempts")) or 0
+	if attempts > 0 then
+		redis.call("HINCRBY", job_key, "attempts", -1)
+	end
+
+	redis.call("HSET", job_key, "worker_id", "")
+	redis.call("LPUSH", pending, job_id)
+	redis.call("LPUSH", notifications, job_id)
+	return 1`)
+
 type Worker struct {
 	Name        string // must match the name of the queue its listening to
 	Concurrency int64  // how many jobs process runs at the same time
@@ -421,6 +459,41 @@ func (w *Worker) retry(ctx context.Context, job Job) error {
 	}
 }
 
+func (w *Worker) release(ctx context.Context, job Job) error {
+	if job.ID == "" {
+		return errors.New("xeyqor: job ID is required")
+	}
+	if job.WorkerID == "" {
+		return errors.New("xeyqor: job has no worker ID")
+	}
+	if job.FencingToken <= 0 {
+		return errors.New("xeyqor: job has an invalid fencing token")
+	}
+
+	prefix := "xeyqor:{" + w.Name + "}:"
+	keys := []string{
+		prefix + "running",
+		prefix + "leases",
+		prefix + "pending",
+		prefix + "notifications",
+		prefix + "job:" + job.ID,
+	}
+
+	count, err := releaseScript.Run(ctx, w.Redis, keys, job.ID, job.WorkerID, job.FencingToken).Int64()
+	if err != nil {
+		return err
+	}
+
+	switch count {
+	case 0:
+		return errors.New("xeyqor: job release rejected: ownership validation failed")
+	case 1:
+		return nil
+	default:
+		return fmt.Errorf("xeyqor: unexpected release result: %d", count)
+	}
+}
+
 func (w *Worker) process(ctx context.Context, job Job) error {
 	if w.Handler == nil {
 		return errors.New("xeyqor: worker handler is required")
@@ -505,9 +578,13 @@ func (w *Worker) process(ctx context.Context, job Job) error {
 
 	err := fmt.Errorf("xeyqor: handler failed: %w", handlerErr)
 
-	// A cancelled handler means shutdown; the job stays in running for lease
-	// recovery instead of being retried.
+	// A cancelled handler means shutdown. Hand the job back so it is not stuck
+	// in running until the lease expires, and refund the attempt: we aborted
+	// the run, the job did not fail.
 	if ctx.Err() != nil {
+		if releaseErr := w.release(context.WithoutCancel(ctx), job); releaseErr != nil {
+			err = errors.Join(err, fmt.Errorf("xeyqor: release job: %w", releaseErr))
+		}
 		return err
 	}
 
