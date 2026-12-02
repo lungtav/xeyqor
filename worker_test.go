@@ -54,6 +54,21 @@ func TestNewWorker(t *testing.T) {
 		{
 			name: "negative reap batch size", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, ReapBatchSize: -1}, concurrencyWanted: 0, wantErr: true,
 		},
+		{
+			name: "unknown backoff type", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, Retry: xeyqor.RetryPolicy{Backoff: "warp"}}, concurrencyWanted: 0, wantErr: true,
+		},
+		{
+			name: "backoff without base delay", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, Retry: xeyqor.RetryPolicy{Backoff: xeyqor.BackoffLinear}}, concurrencyWanted: 0, wantErr: true,
+		},
+		{
+			name: "negative base delay", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, Retry: xeyqor.RetryPolicy{BaseDelayMs: -1}}, concurrencyWanted: 0, wantErr: true,
+		},
+		{
+			name: "negative max delay", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, Retry: xeyqor.RetryPolicy{MaxDelayMs: -1}}, concurrencyWanted: 0, wantErr: true,
+		},
+		{
+			name: "configured backoff", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, Retry: xeyqor.RetryPolicy{Backoff: xeyqor.BackoffExponential, BaseDelayMs: 500, MaxDelayMs: 60000}}, concurrencyWanted: 1, wantErr: false,
+		},
 	}
 
 	for _, tt := range tests {

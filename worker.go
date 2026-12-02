@@ -25,8 +25,9 @@ func (e *JobError) Error() string {
 
 func (e *JobError) Unwrap() error { return e.Err }
 
-// ReaperError reports a reaper failure that is not tied to one job, such as a
-// failed lease scan. Per-job recovery failures are reported as JobError.
+// ReaperError reports a background maintenance failure that is not tied to one
+// job, such as a failed lease scan or retry promotion. Per-job recovery
+// failures are reported as JobError.
 type ReaperError struct {
 	Err error
 }
@@ -36,6 +37,86 @@ func (e *ReaperError) Error() string {
 }
 
 func (e *ReaperError) Unwrap() error { return e.Err }
+
+type BackoffType string
+
+const (
+	BackoffNone        BackoffType = "none"
+	BackoffConstant    BackoffType = "constant"
+	BackoffLinear      BackoffType = "linear"
+	BackoffExponential BackoffType = "exponential"
+)
+
+// RetryPolicy controls the delay before a failed job is retried. The zero value
+// disables backoff and requeues immediately.
+type RetryPolicy struct {
+	Backoff     BackoffType
+	BaseDelayMs int64 // delay unit in milliseconds
+	MaxDelayMs  int64 // upper bound in milliseconds; 0 = no cap
+}
+
+const maxDelayMs = int64(1<<63 - 1)
+
+func (p RetryPolicy) validate() error {
+	if p.BaseDelayMs < 0 {
+		return fmt.Errorf("xeyqor: base delay must not be negative: %d", p.BaseDelayMs)
+	}
+	if p.MaxDelayMs < 0 {
+		return fmt.Errorf("xeyqor: max delay must not be negative: %d", p.MaxDelayMs)
+	}
+
+	switch p.Backoff {
+	case "", BackoffNone:
+		return nil
+	case BackoffConstant, BackoffLinear, BackoffExponential:
+		if p.BaseDelayMs == 0 {
+			return fmt.Errorf("xeyqor: base delay is required for backoff %q", p.Backoff)
+		}
+		return nil
+	default:
+		return fmt.Errorf("xeyqor: unknown backoff type %q", p.Backoff)
+	}
+}
+
+// delay returns the wait before the next run, given the attempt that just
+// failed. Attempts below one are treated as the first attempt.
+func (p RetryPolicy) delay(attempts int64) int64 {
+	if attempts < 1 {
+		attempts = 1
+	}
+
+	var delay int64
+	switch p.Backoff {
+	case BackoffConstant:
+		delay = p.BaseDelayMs
+	case BackoffLinear:
+		delay = saturatingMul(p.BaseDelayMs, attempts)
+	case BackoffExponential:
+		shift := attempts - 1
+		if shift >= 63 {
+			delay = maxDelayMs
+		} else {
+			delay = saturatingMul(p.BaseDelayMs, int64(1)<<shift)
+		}
+	default:
+		return 0
+	}
+
+	if p.MaxDelayMs > 0 && delay > p.MaxDelayMs {
+		delay = p.MaxDelayMs
+	}
+	return delay
+}
+
+func saturatingMul(a, b int64) int64 {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	if a > maxDelayMs/b {
+		return maxDelayMs
+	}
+	return a * b
+}
 
 const (
 	leaseDuration        = 30 * time.Second
@@ -49,6 +130,8 @@ const (
 	// defaultReapBatchSize caps how many expired leases one worker recovers per
 	// tick, so a mass expiry cannot produce an unbounded burst.
 	defaultReapBatchSize = 1000
+	// promoteBatchSize caps how many due retries move to pending per tick.
+	promoteBatchSize = 1000
 )
 
 var claimScript = redis.NewScript(
@@ -172,11 +255,13 @@ var retryScript = redis.NewScript(
 	local dead = KEYS[5]
 	local job_key = KEYS[6]
 	local idempotency_key = KEYS[7]
+	local retry = KEYS[8]
 
 	local job_id = ARGV[1]
 	local worker_id = ARGV[2]
 	local fencing_token = tonumber(ARGV[3])
 	local raw_idempotency_key = ARGV[4]
+	local delay_ms = tonumber(ARGV[5]) or 0
 
 	if redis.call("HGET", job_key, "worker_id") ~= worker_id then
 		return 0
@@ -223,9 +308,13 @@ var retryScript = redis.NewScript(
 		return 2
 	end
 
-	redis.call("LPUSH", pending, job_id)
-	redis.call("LPUSH", notifications, job_id)
 	redis.call("HSET", job_key, "worker_id", "", "status", "pending")
+	if delay_ms > 0 then
+		redis.call("ZADD", retry, milliseconds + delay_ms, job_id)
+	else
+		redis.call("LPUSH", pending, job_id)
+		redis.call("LPUSH", notifications, job_id)
+	end
 	return 1`)
 
 var releaseScript = redis.NewScript(
@@ -274,9 +363,11 @@ var reapScript = redis.NewScript(
 	local dead = KEYS[5]
 	local job_key = KEYS[6]
 	local idempotency_key = KEYS[7]
+	local retry = KEYS[8]
 
 	local job_id = ARGV[1]
 	local raw_idempotency_key = ARGV[2]
+	local delay_ms = tonumber(ARGV[3]) or 0
 
 	-- Re-check the lease inside the script: a heartbeat may have renewed it
 	-- between the scan and this call.
@@ -318,9 +409,39 @@ var reapScript = redis.NewScript(
 	end
 
 	redis.call("HSET", job_key, "worker_id", "", "status", "pending")
-	redis.call("LPUSH", pending, job_id)
-	redis.call("LPUSH", notifications, job_id)
+	if delay_ms > 0 then
+		redis.call("ZADD", retry, milliseconds + delay_ms, job_id)
+	else
+		redis.call("LPUSH", pending, job_id)
+		redis.call("LPUSH", notifications, job_id)
+	end
 	return 1`)
+
+var promoteScript = redis.NewScript(
+	`local retry = KEYS[1]
+	local pending = KEYS[2]
+	local notifications = KEYS[3]
+	local limit = tonumber(ARGV[1])
+
+	local t = redis.call("TIME")
+	local milliseconds = (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
+
+	local moved = 0
+	while moved < limit do
+		local entry = redis.call("ZRANGE", retry, 0, 0, "WITHSCORES")
+		if #entry == 0 then
+			break
+		end
+		if tonumber(entry[2]) > milliseconds then
+			break
+		end
+		redis.call("ZREM", retry, entry[1])
+		redis.call("LPUSH", pending, entry[1])
+		redis.call("LPUSH", notifications, entry[1])
+		moved = moved + 1
+	end
+
+	return moved`)
 
 type Worker struct {
 	Name          string // must match the name of the queue its listening to
@@ -328,6 +449,7 @@ type Worker struct {
 	Handler       Handler
 	OnError       func(error) // optional; receives job and reaper failures; must not block
 	Redis         redis.UniversalClient
+	Retry         RetryPolicy   // optional backoff for failed jobs
 	ReapInterval  time.Duration // how often expired leases are recovered; 0 = 10s
 	ReapBatchSize int           // max expired jobs recovered per tick; 0 = 1000
 }
@@ -338,6 +460,7 @@ type WorkerConfig struct {
 	Redis         redis.UniversalClient
 	Handler       Handler
 	OnError       func(error)   // optional; receives job and reaper failures; must not block
+	Retry         RetryPolicy   // optional backoff for failed jobs
 	ReapInterval  time.Duration // how often expired leases are recovered; 0 = 10s
 	ReapBatchSize int           // max expired jobs recovered per tick; 0 = 1000
 }
@@ -374,6 +497,10 @@ func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 		return nil, fmt.Errorf("xeyqor: reap batch size must not be negative: %d", cfg.ReapBatchSize)
 	}
 
+	if err := cfg.Retry.validate(); err != nil {
+		return nil, err
+	}
+
 	// ping redis
 	if err := cfg.Redis.Ping(ctx).Err(); err != nil {
 		return nil, fmt.Errorf("xeyqor: ping redis %w", err)
@@ -385,6 +512,7 @@ func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 		Redis:         cfg.Redis,
 		Handler:       cfg.Handler,
 		OnError:       cfg.OnError,
+		Retry:         cfg.Retry,
 		ReapInterval:  cfg.ReapInterval,
 		ReapBatchSize: cfg.ReapBatchSize,
 	}
@@ -552,9 +680,11 @@ func (w *Worker) retry(ctx context.Context, job Job) error {
 		prefix + "dead",
 		prefix + "job:" + job.ID,
 		prefix + "idempotency:" + job.IdempotencyKey,
+		prefix + "retry",
 	}
 
-	count, err := retryScript.Run(ctx, w.Redis, keys, job.ID, job.WorkerID, job.FencingToken, job.IdempotencyKey).Int64()
+	delayMs := w.Retry.delay(job.Attempts)
+	count, err := retryScript.Run(ctx, w.Redis, keys, job.ID, job.WorkerID, job.FencingToken, job.IdempotencyKey, delayMs).Int64()
 	if err != nil {
 		return err
 	}
@@ -604,20 +734,39 @@ func (w *Worker) release(ctx context.Context, job Job) error {
 	}
 }
 
-func (w *Worker) reapLoop(ctx context.Context, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+func (w *Worker) maintenanceLoop(ctx context.Context, reapInterval, promoteInterval time.Duration) {
+	reapTicker := time.NewTicker(reapInterval)
+	defer reapTicker.Stop()
+
+	promoteTicker := time.NewTicker(promoteInterval)
+	defer promoteTicker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-reapTicker.C:
 			if err := w.reapOnce(ctx); err != nil && ctx.Err() == nil {
+				w.report(err)
+			}
+		case <-promoteTicker.C:
+			if _, err := w.promoteOnce(ctx); err != nil && ctx.Err() == nil {
 				w.report(err)
 			}
 		}
 	}
+}
+
+// promoteOnce moves at most promoteBatchSize due retries into pending.
+func (w *Worker) promoteOnce(ctx context.Context) (int64, error) {
+	prefix := "xeyqor:{" + w.Name + "}:"
+	keys := []string{prefix + "retry", prefix + "pending", prefix + "notifications"}
+
+	moved, err := promoteScript.Run(ctx, w.Redis, keys, promoteBatchSize).Int64()
+	if err != nil {
+		return 0, &ReaperError{Err: fmt.Errorf("promote retries: %w", err)}
+	}
+	return moved, nil
 }
 
 // reapOnce recovers at most ReapBatchSize expired leases. A lease that is
@@ -659,10 +808,19 @@ func (w *Worker) reapOnce(ctx context.Context) error {
 }
 
 func (w *Worker) reapJob(ctx context.Context, prefix, jobID string) error {
-	idempotencyKey, err := w.Redis.HGet(ctx, prefix+"job:"+jobID, "idempotency_key").Result()
-	if err != nil && !errors.Is(err, redis.Nil) {
-		return &JobError{JobID: jobID, Err: fmt.Errorf("read idempotency key: %w", err)}
+	values, err := w.Redis.HMGet(ctx, prefix+"job:"+jobID, "idempotency_key", "attempts").Result()
+	if err != nil {
+		return &JobError{JobID: jobID, Err: fmt.Errorf("read job: %w", err)}
 	}
+
+	idempotencyKey, _ := values[0].(string)
+	var attempts int64
+	if raw, ok := values[1].(string); ok {
+		if parsed, parseErr := strconv.ParseInt(raw, 10, 64); parseErr == nil {
+			attempts = parsed
+		}
+	}
+	delayMs := w.Retry.delay(attempts)
 
 	keys := []string{
 		prefix + "running",
@@ -672,9 +830,10 @@ func (w *Worker) reapJob(ctx context.Context, prefix, jobID string) error {
 		prefix + "dead",
 		prefix + "job:" + jobID,
 		prefix + "idempotency:" + idempotencyKey,
+		prefix + "retry",
 	}
 
-	count, err := reapScript.Run(ctx, w.Redis, keys, jobID, idempotencyKey).Int64()
+	count, err := reapScript.Run(ctx, w.Redis, keys, jobID, idempotencyKey, delayMs).Int64()
 	if err != nil {
 		return &JobError{JobID: jobID, Err: err}
 	}
@@ -820,16 +979,21 @@ func (w *Worker) Run(ctx context.Context) error {
 	if w.ReapBatchSize < 0 {
 		return fmt.Errorf("xeyqor: reap batch size must not be negative: %d", w.ReapBatchSize)
 	}
+	if err := w.Retry.validate(); err != nil {
+		return err
+	}
 
-	reapCtx, stopReaper := context.WithCancel(ctx)
-	reaperDone := make(chan struct{})
+	promoteInterval := min(time.Second, reapInterval)
+
+	maintenanceCtx, stopMaintenance := context.WithCancel(ctx)
+	maintenanceDone := make(chan struct{})
 	go func() {
-		defer close(reaperDone)
-		w.reapLoop(reapCtx, reapInterval)
+		defer close(maintenanceDone)
+		w.maintenanceLoop(maintenanceCtx, reapInterval, promoteInterval)
 	}()
 	defer func() {
-		stopReaper()
-		<-reaperDone
+		stopMaintenance()
+		<-maintenanceDone
 	}()
 
 	workerID := uuid.NewString()

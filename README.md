@@ -64,6 +64,12 @@ worker, err := xeyqor.NewWorker(ctx, xeyqor.WorkerConfig{
 	// Optional. Defaults: 10s interval, 1000 jobs per tick.
 	ReapInterval:  10 * time.Second,
 	ReapBatchSize: 1000,
+	// Optional. The zero value retries immediately.
+	Retry: xeyqor.RetryPolicy{
+		Backoff:     xeyqor.BackoffExponential,
+		BaseDelayMs: 500,
+		MaxDelayMs:  60_000,
+	},
 	Handler: func(ctx context.Context, job xeyqor.Job) error {
 		return sendEmail(ctx, job.Description)
 	},
@@ -89,6 +95,14 @@ A job whose handler fails or panics is requeued and counted against
 disables retries. Each claim increments `attempts`, so a job is delivered at
 most `MaxRetries + 1` times. Once a run exhausts the budget, the job moves to
 `dead` with `status=dead` and a `dead_at` timestamp.
+
+Backoff is off by default. Set `Retry.Backoff` to `constant`, `linear`, or
+`exponential` and give a base delay in milliseconds. With `B` as the base and
+`N` as the attempt that just failed, the delay is `B` for constant, `B × N` for
+linear, and `B × 2^(N-1)` for exponential. `MaxDelayMs` caps the result; `0`
+means no cap. A delayed job waits in the `retry` sorted set and is moved back to
+`pending` once due. The reaper uses the same policy when it recovers a crashed
+job.
 
 `Job.Status` mirrors the job hash: `pending`, `running`, `completed`, or `dead`.
 A completed job also carries `CompletedAt`, and a dead-lettered one carries
@@ -121,6 +135,7 @@ touch several keys atomically.
 | `notifications` | list | Wake-up signal for idle workers. |
 | `running` | list | Job IDs held by a worker. |
 | `leases` | sorted set | Job ID → lease expiry in milliseconds. |
+| `retry` | sorted set | Job ID → time the next attempt is due, in milliseconds. |
 | `completed` | list | Job IDs that finished successfully. |
 | `dead` | list | Job IDs that exhausted their retries. |
 | `job:<id>` | hash | Job fields: description, worker, fencing token, attempts, retries, status, idempotency key. |
@@ -143,7 +158,6 @@ CGO_ENABLED=1 go test -race ./...
 
 ## Roadmap
 
-- Exponential backoff for retries.
 - Cleanup for completed and dead-lettered jobs.
 - Tests for claim, heartbeat, completion, lease expiry and concurrent workers.
 
