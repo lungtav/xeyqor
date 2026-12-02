@@ -76,6 +76,25 @@ func list(t *testing.T, rdb *redis.Client, key string) []string {
 	return values
 }
 
+func TestClaimSetsInitialLease(t *testing.T) {
+	w, rdb, mr := newRetryTestWorker(t, nil)
+	ctx := t.Context()
+
+	now := time.Now()
+	mr.SetTime(now)
+
+	job := enqueueAndClaim(t, w, rdb, 2)
+
+	score, err := rdb.ZScore(ctx, testPrefix+"leases", job.ID).Result()
+	if err != nil {
+		t.Fatalf("read lease: %v", err)
+	}
+	want := float64(now.UnixMilli() + leaseDuration.Milliseconds())
+	if score != want {
+		t.Fatalf("lease expiry = %f, want %f", score, want)
+	}
+}
+
 func TestRetryRequeuesJob(t *testing.T) {
 	w, rdb, _ := newRetryTestWorker(t, nil)
 	ctx := t.Context()

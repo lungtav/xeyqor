@@ -140,6 +140,7 @@ var claimScript = redis.NewScript(
 	local running = KEYS[3]
 	local worker_id = ARGV[1]
 	local job_prefix = ARGV[2]
+	local lease_duration = tonumber(ARGV[3])
 
 	local job_id = redis.call("LMOVE", pending, running, "RIGHT", "LEFT")
 
@@ -152,7 +153,7 @@ var claimScript = redis.NewScript(
 	local microseconds = tonumber(t[2])
 	local milliseconds = (seconds * 1000) + math.floor(microseconds / 1000)
 
-	local lease_expiry = milliseconds + (30 * 1000)
+	local lease_expiry = milliseconds + lease_duration
 	redis.call("ZADD", leases, lease_expiry, job_id)
 
 	local job_key = job_prefix .. "job:" .. job_id
@@ -562,7 +563,7 @@ func (w *Worker) tryClaim(ctx context.Context, workerID string) (Job, bool, erro
 	prefix := "xeyqor:{" + w.Name + "}:"
 	keys := []string{prefix + "leases", prefix + "pending", prefix + "running"}
 
-	result, err := claimScript.Run(ctx, w.Redis, keys, workerID, prefix).Result()
+	result, err := claimScript.Run(ctx, w.Redis, keys, workerID, prefix, leaseDuration.Milliseconds()).Result()
 
 	if errors.Is(err, redis.Nil) {
 		return Job{}, false, nil
