@@ -3,6 +3,7 @@ package xeyqor
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -124,8 +125,8 @@ func TestRetryRequeuesJob(t *testing.T) {
 	if hash["attempts"] != "1" {
 		t.Fatalf("attempts = %q, want 1", hash["attempts"])
 	}
-	if _, ok := hash["status"]; ok {
-		t.Fatalf("status = %q, want unset", hash["status"])
+	if hash["status"] != "pending" {
+		t.Fatalf("status = %q, want pending", hash["status"])
 	}
 }
 
@@ -202,6 +203,9 @@ func TestRetryDeadLettersExhaustedJob(t *testing.T) {
 	hash := jobHash(t, rdb, job.ID)
 	if hash["status"] != "dead" {
 		t.Fatalf("status = %q, want dead", hash["status"])
+	}
+	if hash["dead_at"] == "" || hash["dead_at"] == "0" {
+		t.Fatalf("dead_at = %q, want a timestamp", hash["dead_at"])
 	}
 	if hash["worker_id"] != "" {
 		t.Fatalf("worker_id = %q, want empty", hash["worker_id"])
@@ -298,6 +302,9 @@ func TestProcessReleasesJobOnShutdown(t *testing.T) {
 	if hash["attempts"] != "0" {
 		t.Fatalf("attempts = %q, want 0 (refunded)", hash["attempts"])
 	}
+	if hash["status"] != "pending" {
+		t.Fatalf("status = %q, want pending", hash["status"])
+	}
 	if hash["worker_id"] != "" {
 		t.Fatalf("worker_id = %q, want empty", hash["worker_id"])
 	}
@@ -326,6 +333,9 @@ func TestReleaseRefundsAttempt(t *testing.T) {
 	hash := jobHash(t, rdb, job.ID)
 	if hash["attempts"] != "0" {
 		t.Fatalf("attempts = %q, want 0", hash["attempts"])
+	}
+	if hash["status"] != "pending" {
+		t.Fatalf("status = %q, want pending", hash["status"])
 	}
 
 	// A second release must not refund twice or requeue twice.
@@ -504,5 +514,45 @@ func TestRunDoesNotReportShutdownRelease(t *testing.T) {
 	case err := <-reported:
 		t.Fatalf("unexpected report for a released job: %v", err)
 	default:
+	}
+}
+
+func TestJobStatusTransitions(t *testing.T) {
+	w, rdb, _ := newRetryTestWorker(t, nil)
+	ctx := t.Context()
+
+	queue, err := NewQueue(ctx, QueueConfig{Name: "emails", Redis: rdb})
+	if err != nil {
+		t.Fatalf("new queue: %v", err)
+	}
+	jobID, err := queue.Add(ctx, Job{Description: "email:send"})
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if hash := jobHash(t, rdb, jobID); hash["status"] != "pending" {
+		t.Fatalf("status after add = %q, want pending", hash["status"])
+	}
+
+	job, err := w.claim(ctx, "worker-1")
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if job.Status != "running" {
+		t.Fatalf("claimed status = %q, want running", job.Status)
+	}
+	if hash := jobHash(t, rdb, job.ID); hash["status"] != "running" {
+		t.Fatalf("status after claim = %q, want running", hash["status"])
+	}
+
+	if err := w.complete(ctx, job.ID, job.WorkerID, job.FencingToken); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	hash := jobHash(t, rdb, job.ID)
+	if hash["status"] != "completed" {
+		t.Fatalf("status after complete = %q, want completed", hash["status"])
+	}
+	completedAt, err := strconv.ParseInt(hash["completed_at"], 10, 64)
+	if err != nil || completedAt <= 0 {
+		t.Fatalf("completed_at = %q, want a timestamp", hash["completed_at"])
 	}
 }

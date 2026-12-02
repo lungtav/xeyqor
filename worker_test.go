@@ -3,6 +3,7 @@ package xeyqor_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/lungtav/xeyqor"
@@ -46,6 +47,12 @@ func TestNewWorker(t *testing.T) {
 		},
 		{
 			name: "configured", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 4}, concurrencyWanted: 4, wantErr: false,
+		},
+		{
+			name: "negative reap interval", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, ReapInterval: -time.Second}, concurrencyWanted: 0, wantErr: true,
+		},
+		{
+			name: "negative reap batch size", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, ReapBatchSize: -1}, concurrencyWanted: 0, wantErr: true,
 		},
 	}
 

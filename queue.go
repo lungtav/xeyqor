@@ -18,6 +18,9 @@ type Job struct {
 	FencingToken   int64  `redis:"fencing_token"`
 	MaxRetries     int64  `redis:"max_retries"` //maximum additional executions allowed after the initial execution.
 	Attempts       int64  `redis:"attempts"`
+	Status         string `redis:"status"`       // pending, running, completed, or dead.
+	CompletedAt    int64  `redis:"completed_at"` // Unix milliseconds.
+	DeadAt         int64  `redis:"dead_at"`      // Unix milliseconds.
 	IdempotencyKey string `redis:"idempotency_key"`
 }
 
@@ -45,6 +48,7 @@ var enqueueScript = redis.NewScript(
 	local job_worker_id = ARGV[5]
 	local job_attempts = ARGV[6]
 	local idempotency_ttl = ARGV[7]
+	local job_idempotency_key = ARGV[8]
 
 	-- Serialize idempotency lookup, job creation and key reservation in one
 	-- Redis operation so concurrent enqueue attempts cannot both succeed.
@@ -60,7 +64,7 @@ var enqueueScript = redis.NewScript(
 		return "exists"
 	end
 
-	redis.call("HSET", job, "id", job_id, "description", job_desc, "fencing_token", job_fencing_token, "worker_id", job_worker_id, "attempts", job_attempts, "max_retries", job_retries)
+	redis.call("HSET", job, "id", job_id, "description", job_desc, "fencing_token", job_fencing_token, "worker_id", job_worker_id, "attempts", job_attempts, "max_retries", job_retries, "status", "pending", "idempotency_key", job_idempotency_key)
 
 	redis.call("LPUSH", pending, job_id)
 
@@ -142,6 +146,7 @@ func (q *Queue) Add(ctx context.Context, job Job) (jobId string, err error) {
 		job.WorkerID,
 		job.Attempts,
 		int64(IDEMPOTENCY_KEY_TTL.Seconds()),
+		job.IdempotencyKey,
 	).Result()
 
 	if err != nil {

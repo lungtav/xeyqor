@@ -15,8 +15,8 @@ single Lua script, so job claiming and completion are atomic by construction.
 Enqueue and consumption work today. `Worker.Run` keeps up to `Concurrency`
 jobs in flight, renews their leases until the outcome is recorded, and records
 completion. A handler failure or panic is retried up to the job's
-`MaxRetries`, then dead-lettered. Expired-lease recovery is not implemented
-yet.
+`MaxRetries`, then dead-lettered. Each worker also recovers expired leases left
+behind by crashed workers.
 
 ## Requirements
 
@@ -50,7 +50,9 @@ negative fencing token or retry count, and one that does not start at zero
 attempts.
 
 Reusing an idempotency key returns the original job ID instead of enqueuing a
-duplicate. Keys expire after 24 hours.
+duplicate. Keys expire after 24 hours, and are deleted when a job is
+dead-lettered so a permanent failure does not block a fresh job with the same
+key.
 
 ## Run a worker
 
@@ -59,6 +61,9 @@ worker, err := xeyqor.NewWorker(ctx, xeyqor.WorkerConfig{
 	Name:        "emails",
 	Redis:       rdb,
 	Concurrency: 4,
+	// Optional. Defaults: 10s interval, 1000 jobs per tick.
+	ReapInterval:  10 * time.Second,
+	ReapBatchSize: 1000,
 	Handler: func(ctx context.Context, job xeyqor.Job) error {
 		return sendEmail(ctx, job.Description)
 	},
@@ -83,17 +88,26 @@ A job whose handler fails or panics is requeued and counted against
 `MaxRetries`, which is the number of retries after the first attempt; `0`
 disables retries. Each claim increments `attempts`, so a job is delivered at
 most `MaxRetries + 1` times. Once a run exhausts the budget, the job moves to
-`dead` with `status=dead`.
+`dead` with `status=dead` and a `dead_at` timestamp.
+
+`Job.Status` mirrors the job hash: `pending`, `running`, `completed`, or `dead`.
+A completed job also carries `CompletedAt`, and a dead-lettered one carries
+`DeadAt`, both in Unix milliseconds.
 
 On graceful shutdown an in-flight job is returned to `pending` and its attempt
-is refunded, so a deploy does not consume the retry budget. A job abandoned by
-a crashed worker stays in `running` until its lease expires; expired-lease
-recovery is not implemented yet.
+is refunded, so a deploy does not consume the retry budget. A job abandoned by a
+crashed worker is recovered by the reaper: every worker scans for expired leases
+every `ReapInterval` (default 10s) and recovers at most `ReapBatchSize` jobs per
+tick (default 1000). A recovered job is requeued, or dead-lettered if it had no
+attempts left. A crash consumes the attempt because it was counted at claim;
+only a graceful release refunds it.
 
 `OnError` receives job failures: handler errors, panics, and failed completion,
 retry or release transitions. Each one is a `*xeyqor.JobError`, which carries
-the job ID and unwraps to the handler's error. `Run` only returns worker-level
-failures (configuration, claim, shutdown), so the two never mix.
+the job ID and unwraps to the handler's error. Reaper failures that are not tied
+to one job, such as a failed lease scan, arrive as `*xeyqor.ReaperError`. `Run`
+only returns worker-level failures (configuration, claim, shutdown), so the two
+never mix.
 
 ## Redis keys
 
@@ -109,7 +123,7 @@ touch several keys atomically.
 | `leases` | sorted set | Job ID → lease expiry in milliseconds. |
 | `completed` | list | Job IDs that finished successfully. |
 | `dead` | list | Job IDs that exhausted their retries. |
-| `job:<id>` | hash | Job fields: description, worker, fencing token, attempts, retries, status. |
+| `job:<id>` | hash | Job fields: description, worker, fencing token, attempts, retries, status, idempotency key. |
 | `idempotency:<key>` | string | Idempotency key → job ID. |
 
 The layout is an implementation detail, not a stable contract.
@@ -129,7 +143,7 @@ CGO_ENABLED=1 go test -race ./...
 
 ## Roadmap
 
-- Expired-lease recovery for jobs left behind by crashed workers.
+- Exponential backoff for retries.
 - Cleanup for completed and dead-lettered jobs.
 - Tests for claim, heartbeat, completion, lease expiry and concurrent workers.
 

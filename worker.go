@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 
@@ -12,7 +13,6 @@ import (
 )
 
 type Handler func(ctx context.Context, job Job) error
-
 
 type JobError struct {
 	JobID string
@@ -25,6 +25,18 @@ func (e *JobError) Error() string {
 
 func (e *JobError) Unwrap() error { return e.Err }
 
+// ReaperError reports a reaper failure that is not tied to one job, such as a
+// failed lease scan. Per-job recovery failures are reported as JobError.
+type ReaperError struct {
+	Err error
+}
+
+func (e *ReaperError) Error() string {
+	return "xeyqor: reaper: " + e.Err.Error()
+}
+
+func (e *ReaperError) Unwrap() error { return e.Err }
+
 const (
 	leaseDuration        = 30 * time.Second
 	leaseRenewalDuration = 10 * time.Second
@@ -32,6 +44,11 @@ const (
 	// go-redis does not interrupt a blocking read when ctx is cancelled, so a
 	// zero timeout would keep Run from stopping while the queue is idle.
 	claimWait = time.Second
+	// defaultReapInterval is how often a worker scans for expired leases.
+	defaultReapInterval = 10 * time.Second
+	// defaultReapBatchSize caps how many expired leases one worker recovers per
+	// tick, so a mass expiry cannot produce an unbounded burst.
+	defaultReapBatchSize = 1000
 )
 
 var claimScript = redis.NewScript(
@@ -58,7 +75,7 @@ var claimScript = redis.NewScript(
 	local job_key = job_prefix .. "job:" .. job_id
 	local fencing_token = redis.call("HINCRBY", job_key, "fencing_token", 1)
 	redis.call("HINCRBY", job_key, "attempts", 1)
-	redis.call("HSET", job_key, "worker_id", worker_id)
+	redis.call("HSET", job_key, "worker_id", worker_id, "status", "running")
 
 	return {job_id, fencing_token}
 `)
@@ -154,10 +171,12 @@ var retryScript = redis.NewScript(
 	local notifications = KEYS[4]
 	local dead = KEYS[5]
 	local job_key = KEYS[6]
+	local idempotency_key = KEYS[7]
 
 	local job_id = ARGV[1]
 	local worker_id = ARGV[2]
 	local fencing_token = tonumber(ARGV[3])
+	local raw_idempotency_key = ARGV[4]
 
 	if redis.call("HGET", job_key, "worker_id") ~= worker_id then
 		return 0
@@ -195,13 +214,18 @@ var retryScript = redis.NewScript(
 
 	if attempts > max_retries then
 		redis.call("RPUSH", dead, job_id)
-		redis.call("HSET", job_key, "status", "dead", "worker_id", "")
+		redis.call("HSET", job_key, "status", "dead", "dead_at", milliseconds, "worker_id", "")
+		-- A dead job must not keep blocking its idempotency key for the rest of
+		-- the TTL, otherwise the same key can never enqueue a fresh job.
+		if raw_idempotency_key ~= "" then
+			redis.call("DEL", idempotency_key)
+		end
 		return 2
 	end
 
 	redis.call("LPUSH", pending, job_id)
 	redis.call("LPUSH", notifications, job_id)
-	redis.call("HSET", job_key, "worker_id", "")
+	redis.call("HSET", job_key, "worker_id", "", "status", "pending")
 	return 1`)
 
 var releaseScript = redis.NewScript(
@@ -237,25 +261,85 @@ var releaseScript = redis.NewScript(
 		redis.call("HINCRBY", job_key, "attempts", -1)
 	end
 
-	redis.call("HSET", job_key, "worker_id", "")
+	redis.call("HSET", job_key, "worker_id", "", "status", "pending")
+	redis.call("LPUSH", pending, job_id)
+	redis.call("LPUSH", notifications, job_id)
+	return 1`)
+
+var reapScript = redis.NewScript(
+	`local running = KEYS[1]
+	local leases = KEYS[2]
+	local pending = KEYS[3]
+	local notifications = KEYS[4]
+	local dead = KEYS[5]
+	local job_key = KEYS[6]
+	local idempotency_key = KEYS[7]
+
+	local job_id = ARGV[1]
+	local raw_idempotency_key = ARGV[2]
+
+	-- Re-check the lease inside the script: a heartbeat may have renewed it
+	-- between the scan and this call.
+	local lease_expiry = redis.call("ZSCORE", leases, job_id)
+	if not lease_expiry then
+		return 0
+	end
+
+	local t = redis.call("TIME")
+	local milliseconds = (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
+	if tonumber(lease_expiry) > milliseconds then
+		return 0
+	end
+
+	-- The lease is stale if the job is no longer in running.
+	if redis.call("LPOS", running, job_id) == false then
+		redis.call("ZREM", leases, job_id)
+		return 0
+	end
+
+	if redis.call("LREM", running, 1, job_id) ~= 1 then
+		return 0
+	end
+
+	redis.call("ZREM", leases, job_id)
+
+	-- A crash consumes the attempt: it was incremented when the job was
+	-- claimed. Only a graceful release refunds it.
+	local attempts = tonumber(redis.call("HGET", job_key, "attempts")) or 0
+	local max_retries = tonumber(redis.call("HGET", job_key, "max_retries")) or 0
+
+	if attempts > max_retries then
+		redis.call("RPUSH", dead, job_id)
+		redis.call("HSET", job_key, "status", "dead", "dead_at", milliseconds, "worker_id", "")
+		if raw_idempotency_key ~= "" then
+			redis.call("DEL", idempotency_key)
+		end
+		return 2
+	end
+
+	redis.call("HSET", job_key, "worker_id", "", "status", "pending")
 	redis.call("LPUSH", pending, job_id)
 	redis.call("LPUSH", notifications, job_id)
 	return 1`)
 
 type Worker struct {
-	Name        string // must match the name of the queue its listening to
-	Concurrency int64  // how many jobs process runs at the same time
-	Handler     Handler
-	OnError     func(error) // optional; receives job failures; must not block
-	Redis       redis.UniversalClient
+	Name          string // must match the name of the queue its listening to
+	Concurrency   int64  // how many jobs process runs at the same time
+	Handler       Handler
+	OnError       func(error) // optional; receives job and reaper failures; must not block
+	Redis         redis.UniversalClient
+	ReapInterval  time.Duration // how often expired leases are recovered; 0 = 10s
+	ReapBatchSize int           // max expired jobs recovered per tick; 0 = 1000
 }
 
 type WorkerConfig struct {
-	Name        string
-	Concurrency int64
-	Redis       redis.UniversalClient
-	Handler     Handler
-	OnError     func(error) // optional; receives job failures; must not block
+	Name          string
+	Concurrency   int64
+	Redis         redis.UniversalClient
+	Handler       Handler
+	OnError       func(error)   // optional; receives job and reaper failures; must not block
+	ReapInterval  time.Duration // how often expired leases are recovered; 0 = 10s
+	ReapBatchSize int           // max expired jobs recovered per tick; 0 = 1000
 }
 
 func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
@@ -282,17 +366,27 @@ func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 		return nil, errors.New("xeyqor: handler is required")
 	}
 
+	if cfg.ReapInterval < 0 {
+		return nil, fmt.Errorf("xeyqor: reap interval must not be negative: %s", cfg.ReapInterval)
+	}
+
+	if cfg.ReapBatchSize < 0 {
+		return nil, fmt.Errorf("xeyqor: reap batch size must not be negative: %d", cfg.ReapBatchSize)
+	}
+
 	// ping redis
 	if err := cfg.Redis.Ping(ctx).Err(); err != nil {
 		return nil, fmt.Errorf("xeyqor: ping redis %w", err)
 	}
 
 	worker := &Worker{
-		Name:        cfg.Name,
-		Concurrency: cfg.Concurrency,
-		Redis:       cfg.Redis,
-		Handler:     cfg.Handler,
-		OnError:     cfg.OnError,
+		Name:          cfg.Name,
+		Concurrency:   cfg.Concurrency,
+		Redis:         cfg.Redis,
+		Handler:       cfg.Handler,
+		OnError:       cfg.OnError,
+		ReapInterval:  cfg.ReapInterval,
+		ReapBatchSize: cfg.ReapBatchSize,
 	}
 
 	return worker, nil
@@ -457,9 +551,10 @@ func (w *Worker) retry(ctx context.Context, job Job) error {
 		prefix + "notifications",
 		prefix + "dead",
 		prefix + "job:" + job.ID,
+		prefix + "idempotency:" + job.IdempotencyKey,
 	}
 
-	count, err := retryScript.Run(ctx, w.Redis, keys, job.ID, job.WorkerID, job.FencingToken).Int64()
+	count, err := retryScript.Run(ctx, w.Redis, keys, job.ID, job.WorkerID, job.FencingToken, job.IdempotencyKey).Int64()
 	if err != nil {
 		return err
 	}
@@ -506,6 +601,89 @@ func (w *Worker) release(ctx context.Context, job Job) error {
 		return nil
 	default:
 		return fmt.Errorf("xeyqor: unexpected release result: %d", count)
+	}
+}
+
+func (w *Worker) reapLoop(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := w.reapOnce(ctx); err != nil && ctx.Err() == nil {
+				w.report(err)
+			}
+		}
+	}
+}
+
+// reapOnce recovers at most ReapBatchSize expired leases. A lease that is
+// renewed between the scan and the script is skipped by the script itself.
+func (w *Worker) reapOnce(ctx context.Context) error {
+	batch := w.ReapBatchSize
+	if batch <= 0 {
+		batch = defaultReapBatchSize
+	}
+
+	prefix := "xeyqor:{" + w.Name + "}:"
+
+	now, err := w.Redis.Time(ctx).Result()
+	if err != nil {
+		return &ReaperError{Err: fmt.Errorf("read time: %w", err)}
+	}
+
+	ids, err := w.Redis.ZRangeByScore(ctx, prefix+"leases", &redis.ZRangeBy{
+		Min:    "-inf",
+		Max:    strconv.FormatInt(now.UnixMilli(), 10),
+		Offset: 0,
+		Count:  int64(batch),
+	}).Result()
+	if err != nil {
+		return &ReaperError{Err: fmt.Errorf("scan leases: %w", err)}
+	}
+
+	var errs []error
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			break
+		}
+		if err := w.reapJob(ctx, prefix, id); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+func (w *Worker) reapJob(ctx context.Context, prefix, jobID string) error {
+	idempotencyKey, err := w.Redis.HGet(ctx, prefix+"job:"+jobID, "idempotency_key").Result()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return &JobError{JobID: jobID, Err: fmt.Errorf("read idempotency key: %w", err)}
+	}
+
+	keys := []string{
+		prefix + "running",
+		prefix + "leases",
+		prefix + "pending",
+		prefix + "notifications",
+		prefix + "dead",
+		prefix + "job:" + jobID,
+		prefix + "idempotency:" + idempotencyKey,
+	}
+
+	count, err := reapScript.Run(ctx, w.Redis, keys, jobID, idempotencyKey).Int64()
+	if err != nil {
+		return &JobError{JobID: jobID, Err: err}
+	}
+
+	switch count {
+	case 0, 1, 2:
+		return nil
+	default:
+		return &JobError{JobID: jobID, Err: fmt.Errorf("unexpected reap result: %d", count)}
 	}
 }
 
@@ -616,8 +794,8 @@ func (w *Worker) process(ctx context.Context, job Job) error {
 	return err
 }
 
-// report hands a job failure to OnError. Run's own return value stays reserved
-// for worker-level failures.
+// report hands a job or reaper failure to OnError. Run's own return value stays
+// reserved for worker-level failures.
 func (w *Worker) report(err error) {
 	if w.OnError != nil {
 		w.OnError(err)
@@ -631,6 +809,28 @@ func (w *Worker) Run(ctx context.Context) error {
 	if w.Concurrency < 1 {
 		return fmt.Errorf("xeyqor: worker concurrency must be positive: %d", w.Concurrency)
 	}
+
+	reapInterval := w.ReapInterval
+	if reapInterval == 0 {
+		reapInterval = defaultReapInterval
+	}
+	if reapInterval < 0 {
+		return fmt.Errorf("xeyqor: reap interval must not be negative: %s", reapInterval)
+	}
+	if w.ReapBatchSize < 0 {
+		return fmt.Errorf("xeyqor: reap batch size must not be negative: %d", w.ReapBatchSize)
+	}
+
+	reapCtx, stopReaper := context.WithCancel(ctx)
+	reaperDone := make(chan struct{})
+	go func() {
+		defer close(reaperDone)
+		w.reapLoop(reapCtx, reapInterval)
+	}()
+	defer func() {
+		stopReaper()
+		<-reaperDone
+	}()
 
 	workerID := uuid.NewString()
 
