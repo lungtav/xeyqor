@@ -275,8 +275,8 @@ func TestProcessReleasesJobOnShutdown(t *testing.T) {
 	<-started
 	cancel()
 
-	if err := <-done; err == nil {
-		t.Fatal("process returned nil after shutdown")
+	if err := <-done; err != nil {
+		t.Fatalf("process: %v", err)
 	}
 
 	if pending := list(t, rdb, "pending"); len(pending) != 1 || pending[0] != job.ID {
@@ -425,5 +425,84 @@ func TestRunStopsWhenIdle(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not stop after cancellation")
+	}
+}
+
+func TestRunReportsJobError(t *testing.T) {
+	cause := errors.New("boom")
+	w, rdb, _ := newRetryTestWorker(t, func(context.Context, Job) error {
+		return cause
+	})
+	reported := make(chan error, 1)
+	w.OnError = func(err error) { reported <- err }
+
+	queue, err := NewQueue(t.Context(), QueueConfig{Name: "emails", Redis: rdb})
+	if err != nil {
+		t.Fatalf("new queue: %v", err)
+	}
+	jobID, err := queue.Add(t.Context(), Job{Description: "email:send"})
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+
+	select {
+	case err := <-reported:
+		var jobErr *JobError
+		if !errors.As(err, &jobErr) {
+			t.Fatalf("reported %T, want *JobError", err)
+		}
+		if jobErr.JobID != jobID {
+			t.Fatalf("reported job %s, want %s", jobErr.JobID, jobID)
+		}
+		if !errors.Is(err, cause) {
+			t.Fatalf("reported %v, want it to wrap the handler error", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not report the job error")
+	}
+
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run returned %v, want context.Canceled", err)
+	}
+}
+
+func TestRunDoesNotReportShutdownRelease(t *testing.T) {
+	started := make(chan struct{})
+	w, rdb, _ := newRetryTestWorker(t, func(ctx context.Context, _ Job) error {
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	reported := make(chan error, 1)
+	w.OnError = func(err error) { reported <- err }
+
+	queue, err := NewQueue(t.Context(), QueueConfig{Name: "emails", Redis: rdb})
+	if err != nil {
+		t.Fatalf("new queue: %v", err)
+	}
+	if _, err := queue.Add(t.Context(), Job{Description: "email:send"}); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+
+	<-started
+	cancel()
+
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run returned %v, want context.Canceled", err)
+	}
+	select {
+	case err := <-reported:
+		t.Fatalf("unexpected report for a released job: %v", err)
+	default:
 	}
 }
