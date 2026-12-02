@@ -456,49 +456,70 @@ func (w *Worker) process(ctx context.Context, job Job) error {
 	}()
 
 	go func() {
+		// A panicking handler must fail the job, not the worker.
+		defer func() {
+			if r := recover(); r != nil {
+				handlerDone <- fmt.Errorf("xeyqor: handler panicked: %v", r)
+			}
+		}()
 		handlerDone <- w.Handler(handlerCtx, job)
 	}()
 
+	var (
+		handlerErr       error
+		heartbeatErr     error
+		heartbeatRunning = true
+	)
+
 	select {
-	case err := <-heartbeatDone:
+	case handlerErr = <-handlerDone:
+		// Keep the heartbeat running while the outcome is recorded. A slow
+		// completion must not let the lease expire underneath us.
+
+	case heartbeatErr = <-heartbeatDone:
+		heartbeatRunning = false
 		// Stop the handler and wait: no work may outlive this job.
 		stopHandler()
-		handlerErr := <-handlerDone
+		handlerErr = <-handlerDone
+	}
 
-		if err == nil {
-			err = errors.New("xeyqor: heartbeat stopped unexpectedly")
-		} else {
-			err = fmt.Errorf("xeyqor: heartbeat failed: %w", err)
+	// Lease renewal stops only after the outcome has been written.
+	stopBeat := func() {
+		if !heartbeatRunning {
+			return
 		}
-		if handlerErr != nil && !errors.Is(handlerErr, context.Canceled) {
-			err = errors.Join(err, fmt.Errorf("xeyqor: handler failed: %w", handlerErr))
-		}
-		return err
-
-	case handlerErr := <-handlerDone:
-		// Stop the heartbeat before completing so the scripts cannot interleave.
 		stopHeartbeat()
 		<-heartbeatDone
+	}
+	defer stopBeat()
 
-		if handlerErr != nil {
-			err := fmt.Errorf("xeyqor: handler failed: %w", handlerErr)
-			// Only a real handler failure is retryable. A cancelled handler means
-			// shutdown; the job stays in running for lease recovery.
-			if ctx.Err() == nil {
-				if retryErr := w.retry(ctx, job); retryErr != nil {
-					err = errors.Join(err, fmt.Errorf("xeyqor: retry job: %w", retryErr))
-				}
-			}
-			return err
+	// A handler can succeed at the same moment the heartbeat stops. Record that
+	// success rather than losing it.
+	if handlerErr == nil {
+		// Record success even while shutting down; otherwise the job stays in running.
+		if err := w.complete(context.WithoutCancel(ctx), job.ID, job.WorkerID, job.FencingToken); err != nil {
+			return fmt.Errorf("xeyqor: complete job: %w", err)
 		}
+		return nil
 	}
 
-	// Record success even while shutting down; otherwise the job stays in running.
-	if err := w.complete(context.WithoutCancel(ctx), job.ID, job.WorkerID, job.FencingToken); err != nil {
-		return fmt.Errorf("xeyqor: complete job: %w", err)
+	err := fmt.Errorf("xeyqor: handler failed: %w", handlerErr)
+
+	// A cancelled handler means shutdown; the job stays in running for lease
+	// recovery instead of being retried.
+	if ctx.Err() != nil {
+		return err
 	}
 
-	return nil
+	// The heartbeat failing no longer means the job is lost: retry revalidates
+	// ownership before requeueing, so it is safe to try either way.
+	if heartbeatErr != nil {
+		err = errors.Join(err, fmt.Errorf("xeyqor: heartbeat failed: %w", heartbeatErr))
+	}
+	if retryErr := w.retry(ctx, job); retryErr != nil {
+		err = errors.Join(err, fmt.Errorf("xeyqor: retry job: %w", retryErr))
+	}
+	return err
 }
 
 func (w *Worker) Run(ctx context.Context) error {
