@@ -62,6 +62,9 @@ worker, err := xeyqor.NewWorker(ctx, xeyqor.WorkerConfig{
 	Handler: func(ctx context.Context, job xeyqor.Job) error {
 		return sendEmail(ctx, job.Description)
 	},
+	OnError: func(err error) { // optional
+		slog.Error("job failed", "err", err)
+	},
 })
 if err != nil {
 	return err
@@ -86,6 +89,11 @@ On graceful shutdown an in-flight job is returned to `pending` and its attempt
 is refunded, so a deploy does not consume the retry budget. A job abandoned by
 a crashed worker stays in `running` until its lease expires; expired-lease
 recovery is not implemented yet.
+
+`OnError` receives job failures: handler errors, panics, and failed completion,
+retry or release transitions. Each one is a `*xeyqor.JobError`, which carries
+the job ID and unwraps to the handler's error. `Run` only returns worker-level
+failures (configuration, claim, shutdown), so the two never mix.
 
 ## Redis keys
 
