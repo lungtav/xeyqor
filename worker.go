@@ -142,11 +142,26 @@ var claimScript = redis.NewScript(
 	local job_prefix = ARGV[2]
 	local lease_duration = tonumber(ARGV[3])
 
-	local job_id = redis.call("LMOVE", pending, running, "RIGHT", "LEFT")
+	-- Validate the job hash before moving the ID into running. A missing hash
+	-- means there is nothing to run, so drop the orphan instead of moving it
+	-- and creating a partial job hash, then try the next entry.
+	local job_id
+	local job_key
+	while true do
+		job_id = redis.call("LINDEX", pending, -1)
+		if not job_id then
+			return nil
+		end
 
-	if not job_id then
-		return nil
+		job_key = job_prefix .. "job:" .. job_id
+		if redis.call("EXISTS", job_key) == 1 then
+			break
+		end
+
+		redis.call("LREM", pending, 1, job_id)
 	end
+
+	redis.call("LMOVE", pending, running, "RIGHT", "LEFT")
 
 	local t = redis.call("TIME")
 	local seconds = tonumber(t[1])
@@ -156,7 +171,6 @@ var claimScript = redis.NewScript(
 	local lease_expiry = milliseconds + lease_duration
 	redis.call("ZADD", leases, lease_expiry, job_id)
 
-	local job_key = job_prefix .. "job:" .. job_id
 	local fencing_token = redis.call("HINCRBY", job_key, "fencing_token", 1)
 	redis.call("HINCRBY", job_key, "attempts", 1)
 	redis.call("HSET", job_key, "worker_id", worker_id, "status", "running")

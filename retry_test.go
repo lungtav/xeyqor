@@ -95,6 +95,51 @@ func TestClaimSetsInitialLease(t *testing.T) {
 	}
 }
 
+func TestClaimSkipsJobWithMissingHash(t *testing.T) {
+	w, rdb, _ := newRetryTestWorker(t, nil)
+	ctx := t.Context()
+
+	queue, err := NewQueue(ctx, QueueConfig{Name: "emails", Redis: rdb})
+	if err != nil {
+		t.Fatalf("new queue: %v", err)
+	}
+
+	orphanID, err := queue.Add(ctx, Job{Description: "orphan", MaxRetries: 1})
+	if err != nil {
+		t.Fatalf("add orphan: %v", err)
+	}
+	validID, err := queue.Add(ctx, Job{Description: "valid", MaxRetries: 1})
+	if err != nil {
+		t.Fatalf("add valid: %v", err)
+	}
+
+	if err := rdb.Del(ctx, testPrefix+"job:"+orphanID).Err(); err != nil {
+		t.Fatalf("delete orphan hash: %v", err)
+	}
+
+	job, err := w.claim(ctx, "worker-1")
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if job.ID != validID {
+		t.Fatalf("claimed %s, want %s", job.ID, validID)
+	}
+
+	if pending := list(t, rdb, "pending"); len(pending) != 0 {
+		t.Fatalf("pending = %v, want empty", pending)
+	}
+	if running := list(t, rdb, "running"); len(running) != 1 || running[0] != validID {
+		t.Fatalf("running = %v, want [%s]", running, validID)
+	}
+
+	if exists, err := rdb.Exists(ctx, testPrefix+"job:"+orphanID).Result(); err != nil || exists != 0 {
+		t.Fatalf("orphan hash exists = %d, err = %v; want 0, nil", exists, err)
+	}
+	if _, err := rdb.ZScore(ctx, testPrefix+"leases", orphanID).Result(); !errors.Is(err, redis.Nil) {
+		t.Fatalf("orphan lease still exists: %v", err)
+	}
+}
+
 func TestRetryRequeuesJob(t *testing.T) {
 	w, rdb, _ := newRetryTestWorker(t, nil)
 	ctx := t.Context()
