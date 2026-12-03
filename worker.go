@@ -356,7 +356,10 @@ var retryScript = redis.NewScript(
 		redis.call("ZADD", retry, milliseconds + delay_ms, job_id)
 	else
 		redis.call("LPUSH", pending, job_id)
-		redis.call("LPUSH", notifications, job_id)
+		-- One wake-up token is enough; a woken worker drains pending directly.
+		if redis.call("LLEN", notifications) == 0 then
+			redis.call("LPUSH", notifications, job_id)
+		end
 	end
 	return 1`)
 
@@ -406,7 +409,10 @@ var releaseScript = redis.NewScript(
 
 	redis.call("HSET", job_key, "worker_id", "", "status", "pending")
 	redis.call("LPUSH", pending, job_id)
-	redis.call("LPUSH", notifications, job_id)
+	-- One wake-up token is enough; a woken worker drains pending directly.
+	if redis.call("LLEN", notifications) == 0 then
+		redis.call("LPUSH", notifications, job_id)
+	end
 	return 1`)
 
 var reapScript = redis.NewScript(
@@ -467,7 +473,10 @@ var reapScript = redis.NewScript(
 		redis.call("ZADD", retry, milliseconds + delay_ms, job_id)
 	else
 		redis.call("LPUSH", pending, job_id)
-		redis.call("LPUSH", notifications, job_id)
+		-- One wake-up token is enough; a woken worker drains pending directly.
+		if redis.call("LLEN", notifications) == 0 then
+			redis.call("LPUSH", notifications, job_id)
+		end
 	end
 	return 1`)
 
@@ -481,6 +490,7 @@ var promoteScript = redis.NewScript(
 	local milliseconds = (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
 
 	local moved = 0
+	local last_moved
 	while moved < limit do
 		local entry = redis.call("ZRANGE", retry, 0, 0, "WITHSCORES")
 		if #entry == 0 then
@@ -491,8 +501,13 @@ var promoteScript = redis.NewScript(
 		end
 		redis.call("ZREM", retry, entry[1])
 		redis.call("LPUSH", pending, entry[1])
-		redis.call("LPUSH", notifications, entry[1])
+		last_moved = entry[1]
 		moved = moved + 1
+	end
+
+	-- One wake-up token covers every promoted job.
+	if moved > 0 and redis.call("LLEN", notifications) == 0 then
+		redis.call("LPUSH", notifications, last_moved)
 	end
 
 	return moved`)

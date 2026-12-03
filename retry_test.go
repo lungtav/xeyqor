@@ -150,9 +150,9 @@ func TestRetryRequeuesJob(t *testing.T) {
 		t.Fatalf("attempts after claim = %d, want 1", job.Attempts)
 	}
 
-	notificationsBefore, err := rdb.LLen(ctx, testPrefix+"notifications").Result()
-	if err != nil {
-		t.Fatalf("count notifications: %v", err)
+	// Drain the wake token left by enqueue so retry has to raise a new one.
+	if err := rdb.Del(ctx, testPrefix+"notifications").Err(); err != nil {
+		t.Fatalf("drain notifications: %v", err)
 	}
 
 	if err := w.retry(ctx, job); err != nil {
@@ -179,8 +179,8 @@ func TestRetryRequeuesJob(t *testing.T) {
 	if err != nil {
 		t.Fatalf("count notifications: %v", err)
 	}
-	if notificationsAfter != notificationsBefore+1 {
-		t.Fatalf("notifications = %d, want %d", notificationsAfter, notificationsBefore+1)
+	if notificationsAfter != 1 {
+		t.Fatalf("notifications = %d, want 1", notificationsAfter)
 	}
 
 	hash := jobHash(t, rdb, job.ID)

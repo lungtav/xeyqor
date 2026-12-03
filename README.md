@@ -160,7 +160,7 @@ touch several keys atomically.
 | Key | Type | Purpose |
 | --- | --- | --- |
 | `pending` | list | Job IDs waiting to be claimed, oldest on the right. |
-| `notifications` | list | Wake-up signal for idle workers. |
+| `notifications` | list | Wake-up signal for idle workers. Holds at most one token. |
 | `running` | list | Job IDs held by a worker. |
 | `leases` | sorted set | Job ID → lease expiry in milliseconds. |
 | `retry` | sorted set | Job ID → time the next attempt is due, in milliseconds. |

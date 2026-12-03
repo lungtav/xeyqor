@@ -68,7 +68,15 @@ var enqueueScript = redis.NewScript(
 
 	redis.call("LPUSH", pending, job_id)
 
-	redis.call("LPUSH", notifications, job_id)
+	-- A wake-up token only matters when none is waiting: a woken worker drains
+	-- pending directly. Push only when the list is empty, and collapse any
+	-- backlog left by an older version.
+	local wakes = redis.call("LLEN", notifications)
+	if wakes == 0 then
+		redis.call("LPUSH", notifications, job_id)
+	elseif wakes > 1 then
+		redis.call("LTRIM", notifications, 0, 0)
+	end
 
 	if idempotency_key ~= '' then
 		redis.call("SET", idempotency_key, job_id, "EX", idempotency_ttl)
