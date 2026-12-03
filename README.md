@@ -61,6 +61,9 @@ worker, err := xeyqor.NewWorker(ctx, xeyqor.WorkerConfig{
 	Name:        "emails",
 	Redis:       rdb,
 	Concurrency: 4,
+	// Optional. Defaults: a 30s lease renewed every 10s.
+	LeaseDuration: 30 * time.Second,
+	LeaseRenewal:  10 * time.Second,
 	// Optional. Defaults: 10s interval, 1000 jobs per tick.
 	ReapInterval:  10 * time.Second,
 	ReapBatchSize: 1000,
@@ -92,6 +95,12 @@ return worker.Run(ctx) // blocks until ctx is cancelled
 a slow job never idles the other slots. When nothing is pending it blocks on the
 queue's notification list in one-second waits, so cancellation is noticed
 promptly.
+
+`LeaseDuration` is how long a claim stays valid before the reaper may recover a
+crashed worker's job. `LeaseRenewal` is how often a running job extends that
+lease. The renewal must be positive and at most half the lease, so one slow
+heartbeat cannot let the lease expire while the handler is still running. Zero
+defaults to a 30s lease renewed every 10s (`LeaseDuration / 3`).
 
 A job whose handler fails or panics is requeued and counted against
 `MaxRetries`, which is the number of retries after the first attempt; `0`

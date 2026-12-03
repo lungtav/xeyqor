@@ -90,7 +90,7 @@ func TestClaimSetsInitialLease(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read lease: %v", err)
 	}
-	want := float64(now.UnixMilli() + leaseDuration.Milliseconds())
+	want := float64(now.UnixMilli() + defaultLeaseDuration.Milliseconds())
 	if score != want {
 		t.Fatalf("lease expiry = %f, want %f", score, want)
 	}

@@ -143,8 +143,9 @@ func saturatingMul(a, b int64) int64 {
 }
 
 const (
-	leaseDuration        = 30 * time.Second
-	leaseRenewalDuration = 10 * time.Second
+	// defaultLeaseDuration is how long a claim stays valid before the reaper
+	// may recover it. LeaseRenewal defaults to a third of this.
+	defaultLeaseDuration = 30 * time.Second
 	// claimWait bounds how long a claim blocks on the notification list.
 	// go-redis does not interrupt a blocking read when ctx is cancelled, so a
 	// zero timeout would keep Run from stopping while the queue is idle.
@@ -160,6 +161,32 @@ const (
 	// removes per sweep.
 	retentionBatchSize = 1000
 )
+
+// leaseConfig fills in the lease defaults and checks that the renewal interval
+// leaves enough margin before the lease expires.
+func leaseConfig(lease, renewal time.Duration) (time.Duration, time.Duration, error) {
+	if lease == 0 {
+		lease = defaultLeaseDuration
+	}
+	if lease < 0 {
+		return 0, 0, fmt.Errorf("xeyqor: lease duration must not be negative: %s", lease)
+	}
+	if renewal == 0 {
+		renewal = lease / 3
+	}
+	if renewal < 0 {
+		return 0, 0, fmt.Errorf("xeyqor: lease renewal must not be negative: %s", renewal)
+	}
+	if renewal <= 0 {
+		return 0, 0, errors.New("xeyqor: lease renewal must be positive")
+	}
+	// A renewal at or above half the lease leaves no room for a slow heartbeat
+	// before the reaper can steal a job that is still running.
+	if renewal*2 > lease {
+		return 0, 0, fmt.Errorf("xeyqor: lease renewal %s must be at most half of lease duration %s", renewal, lease)
+	}
+	return lease, renewal, nil
+}
 
 var claimScript = redis.NewScript(
 	`local leases = KEYS[1]
@@ -555,8 +582,14 @@ var cleanupScript = redis.NewScript(
 	return removed`)
 
 type Worker struct {
-	Name          string // must match the name of the queue its listening to
-	Concurrency   int64  // how many jobs process runs at the same time
+	Name        string // must match the name of the queue its listening to
+	Concurrency int64  // how many jobs process runs at the same time
+	// LeaseDuration is how long a claim stays valid before the reaper may
+	// recover it. 0 = 30s.
+	LeaseDuration time.Duration
+	// LeaseRenewal is how often a running job extends its lease. It must be
+	// positive and at most half of LeaseDuration. 0 = LeaseDuration / 3.
+	LeaseRenewal  time.Duration
 	Handler       Handler
 	OnError       func(error) // optional; receives job and reaper failures; must not block
 	Redis         redis.UniversalClient
@@ -570,8 +603,14 @@ type Worker struct {
 }
 
 type WorkerConfig struct {
-	Name          string
-	Concurrency   int64
+	Name        string
+	Concurrency int64
+	// LeaseDuration is how long a claim stays valid before the reaper may
+	// recover it. 0 = 30s.
+	LeaseDuration time.Duration
+	// LeaseRenewal is how often a running job extends its lease. It must be
+	// positive and at most half of LeaseDuration. 0 = LeaseDuration / 3.
+	LeaseRenewal  time.Duration
 	Redis         redis.UniversalClient
 	Handler       Handler
 	OnError       func(error)   // optional; receives job and reaper failures; must not block
@@ -624,6 +663,13 @@ func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 		return nil, fmt.Errorf("xeyqor: dead retention must not be negative: %s", cfg.DeadRetention)
 	}
 
+	lease, renewal, err := leaseConfig(cfg.LeaseDuration, cfg.LeaseRenewal)
+	if err != nil {
+		return nil, err
+	}
+	cfg.LeaseDuration = lease
+	cfg.LeaseRenewal = renewal
+
 	if err := cfg.Retry.validate(); err != nil {
 		return nil, err
 	}
@@ -636,6 +682,8 @@ func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 	worker := &Worker{
 		Name:               cfg.Name,
 		Concurrency:        cfg.Concurrency,
+		LeaseDuration:      cfg.LeaseDuration,
+		LeaseRenewal:       cfg.LeaseRenewal,
 		Redis:              cfg.Redis,
 		Handler:            cfg.Handler,
 		OnError:            cfg.OnError,
@@ -680,7 +728,7 @@ func (w *Worker) tryClaim(ctx context.Context, workerID string) (Job, bool, erro
 	prefix := "xeyqor:{" + w.Name + "}:"
 	keys := []string{prefix + "leases", prefix + "pending", prefix + "running"}
 
-	result, err := claimScript.Run(ctx, w.Redis, keys, workerID, prefix, leaseDuration.Milliseconds()).Result()
+	result, err := claimScript.Run(ctx, w.Redis, keys, workerID, prefix, w.LeaseDuration.Milliseconds()).Result()
 
 	if errors.Is(err, redis.Nil) {
 		return Job{}, false, nil
@@ -1036,7 +1084,7 @@ func (w *Worker) process(ctx context.Context, job Job) error {
 	heartbeatCtx, stopHeartbeat := context.WithCancel(ctx)
 	defer stopHeartbeat()
 
-	ticker := time.NewTicker(leaseRenewalDuration)
+	ticker := time.NewTicker(w.LeaseRenewal)
 	defer ticker.Stop()
 
 	heartbeatDone := make(chan error, 1)
@@ -1048,7 +1096,7 @@ func (w *Worker) process(ctx context.Context, job Job) error {
 			job.ID,
 			job.WorkerID,
 			job.FencingToken,
-			leaseDuration,
+			w.LeaseDuration,
 			ticker,
 		)
 	}()
@@ -1159,6 +1207,14 @@ func (w *Worker) Run(ctx context.Context) error {
 	if w.DeadRetention < 0 {
 		return fmt.Errorf("xeyqor: dead retention must not be negative: %s", w.DeadRetention)
 	}
+
+	lease, renewal, err := leaseConfig(w.LeaseDuration, w.LeaseRenewal)
+	if err != nil {
+		return err
+	}
+	w.LeaseDuration = lease
+	w.LeaseRenewal = renewal
+
 	if err := w.Retry.validate(); err != nil {
 		return err
 	}

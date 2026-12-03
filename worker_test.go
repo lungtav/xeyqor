@@ -78,6 +78,21 @@ func TestNewWorker(t *testing.T) {
 		{
 			name: "configured backoff", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, Retry: xeyqor.RetryPolicy{Backoff: xeyqor.BackoffExponential, BaseDelayMs: 500, MaxDelayMs: 60000}}, concurrencyWanted: 1, wantErr: false,
 		},
+		{
+			name: "negative lease duration", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, LeaseDuration: -time.Second}, concurrencyWanted: 0, wantErr: true,
+		},
+		{
+			name: "negative lease renewal", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, LeaseRenewal: -time.Second}, concurrencyWanted: 0, wantErr: true,
+		},
+		{
+			name: "renewal equals lease", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, LeaseDuration: 10 * time.Second, LeaseRenewal: 10 * time.Second}, concurrencyWanted: 0, wantErr: true,
+		},
+		{
+			name: "renewal above half the lease", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, LeaseDuration: 10 * time.Second, LeaseRenewal: 6 * time.Second}, concurrencyWanted: 0, wantErr: true,
+		},
+		{
+			name: "configured lease", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, LeaseDuration: 5 * time.Second, LeaseRenewal: time.Second}, concurrencyWanted: 1, wantErr: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -100,5 +115,27 @@ func TestNewWorker(t *testing.T) {
 				return
 			}
 		})
+	}
+}
+
+func TestWorkerLeaseDefaults(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	worker, err := xeyqor.NewWorker(t.Context(), xeyqor.WorkerConfig{
+		Name:    "emails",
+		Redis:   rdb,
+		Handler: func(context.Context, xeyqor.Job) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	if worker.LeaseDuration != 30*time.Second {
+		t.Fatalf("lease duration = %s, want 30s", worker.LeaseDuration)
+	}
+	if worker.LeaseRenewal != 10*time.Second {
+		t.Fatalf("lease renewal = %s, want 10s", worker.LeaseRenewal)
 	}
 }
