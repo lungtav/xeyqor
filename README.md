@@ -107,6 +107,21 @@ means no cap. A delayed job waits in the `retry` sorted set and is moved back to
 `pending` once due. The reaper uses the same policy when it recovers a crashed
 job.
 
+A handler can mark a failure as permanent, for errors that will never succeed on
+retry:
+
+```go
+return xeyqor.Permanent(fmt.Errorf("invalid payload: %q", body))
+// or
+return fmt.Errorf("invalid payload: %w", xeyqor.ErrPermanent)
+```
+
+The job is dead-lettered after that run without consuming its remaining
+retries; the attempt is still counted. Both forms satisfy
+`errors.Is(err, xeyqor.ErrPermanent)`, including through the `*JobError`
+delivered to `OnError`. A shutdown release still wins: if the context is
+cancelled, the job returns to `pending` and the attempt is refunded.
+
 `Job.Status` mirrors the job hash: `pending`, `running`, `completed`, or `dead`.
 A completed job also carries `CompletedAt`, and a dead-lettered one carries
 `DeadAt`, both in Unix milliseconds.

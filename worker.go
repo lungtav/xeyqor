@@ -25,6 +25,30 @@ func (e *JobError) Error() string {
 
 func (e *JobError) Unwrap() error { return e.Err }
 
+// ErrPermanent marks a handler error that will not succeed on retry. A job that
+// fails with it is dead-lettered without using its remaining retries.
+var ErrPermanent = errors.New("xeyqor: permanent job error")
+
+type permanentError struct {
+	err error
+}
+
+func (e *permanentError) Error() string { return e.err.Error() }
+func (e *permanentError) Unwrap() error { return e.err }
+
+// Is lets errors.Is(err, ErrPermanent) recognize a helper-wrapped error.
+func (e *permanentError) Is(target error) bool { return target == ErrPermanent }
+
+// Permanent marks err as a failure that must not be retried. The job is
+// dead-lettered after the current run instead of consuming its remaining
+// retries. Permanent(nil) returns nil.
+func Permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &permanentError{err: err}
+}
+
 // ReaperError reports a background maintenance failure that is not tied to one
 // job, such as a failed lease scan or retry promotion. Per-job recovery
 // failures are reported as JobError.
@@ -280,6 +304,7 @@ var retryScript = redis.NewScript(
 	local fencing_token = tonumber(ARGV[3])
 	local raw_idempotency_key = ARGV[4]
 	local delay_ms = tonumber(ARGV[5]) or 0
+	local force_dead = tonumber(ARGV[6]) or 0
 
 	if redis.call("HGET", job_key, "worker_id") ~= worker_id then
 		return 0
@@ -315,7 +340,7 @@ var retryScript = redis.NewScript(
 	local attempts = tonumber(redis.call("HGET", job_key, "attempts")) or 0
 	local max_retries = tonumber(redis.call("HGET", job_key, "max_retries")) or 0
 
-	if attempts > max_retries then
+	if force_dead == 1 or attempts > max_retries then
 		redis.call("RPUSH", dead, job_id)
 		redis.call("HSET", job_key, "status", "dead", "dead_at", milliseconds, "worker_id", "")
 		-- A dead job must not keep blocking its idempotency key for the rest of
@@ -750,6 +775,12 @@ func (w *Worker) complete(ctx context.Context, jobID, workerID string, fencingTo
 }
 
 func (w *Worker) retry(ctx context.Context, job Job) error {
+	return w.finish(ctx, job, false)
+}
+
+// finish records a failed run. A permanent failure is dead-lettered without
+// consuming the remaining retries.
+func (w *Worker) finish(ctx context.Context, job Job, permanent bool) error {
 	if job.ID == "" {
 		return errors.New("xeyqor: job ID is required")
 	}
@@ -772,8 +803,13 @@ func (w *Worker) retry(ctx context.Context, job Job) error {
 		prefix + "retry",
 	}
 
+	forceDead := 0
+	if permanent {
+		forceDead = 1
+	}
+
 	delayMs := w.Retry.delay(job.Attempts)
-	count, err := retryScript.Run(ctx, w.Redis, keys, job.ID, job.WorkerID, job.FencingToken, job.IdempotencyKey, delayMs).Int64()
+	count, err := retryScript.Run(ctx, w.Redis, keys, job.ID, job.WorkerID, job.FencingToken, job.IdempotencyKey, delayMs, forceDead).Int64()
 	if err != nil {
 		return err
 	}
@@ -1069,7 +1105,8 @@ func (w *Worker) process(ctx context.Context, job Job) error {
 	if heartbeatErr != nil {
 		err = errors.Join(err, fmt.Errorf("xeyqor: heartbeat failed: %w", heartbeatErr))
 	}
-	if retryErr := w.retry(ctx, job); retryErr != nil {
+	permanent := errors.Is(handlerErr, ErrPermanent)
+	if retryErr := w.finish(ctx, job, permanent); retryErr != nil {
 		err = errors.Join(err, fmt.Errorf("xeyqor: retry job: %w", retryErr))
 	}
 	return err
