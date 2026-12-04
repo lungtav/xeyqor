@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strconv"
 	"sync"
 	"time"
@@ -116,6 +117,11 @@ type RetryPolicy struct {
 	Backoff     BackoffType
 	BaseDelayMs int64 // delay unit in milliseconds
 	MaxDelayMs  int64 // upper bound in milliseconds; 0 = no cap
+	// Jitter is the fraction of the delay that is randomized, in [0, 1]. 0,
+	// the default, keeps delays exact. 0.5 spreads a delay over its lower half;
+	// 1 spreads it from zero to the full delay. Jitter only shortens a delay,
+	// so MaxDelayMs remains an upper bound.
+	Jitter float64
 }
 
 const maxDelayMs = int64(1<<63 - 1)
@@ -126,6 +132,9 @@ func (p RetryPolicy) validate() error {
 	}
 	if p.MaxDelayMs < 0 {
 		return fmt.Errorf("xeyqor: max delay must not be negative: %d", p.MaxDelayMs)
+	}
+	if p.Jitter < 0 || p.Jitter > 1 {
+		return fmt.Errorf("xeyqor: jitter must be between 0 and 1: %g", p.Jitter)
 	}
 
 	switch p.Backoff {
@@ -167,6 +176,10 @@ func (p RetryPolicy) delay(attempts int64) int64 {
 
 	if p.MaxDelayMs > 0 && delay > p.MaxDelayMs {
 		delay = p.MaxDelayMs
+	}
+	if p.Jitter > 0 {
+		// Scale by [1-Jitter, 1] so the result never exceeds the capped delay.
+		delay = int64(float64(delay) * (1 - p.Jitter + rand.Float64()*p.Jitter))
 	}
 	return delay
 }
@@ -637,11 +650,15 @@ type Worker struct {
 	// DrainTimeout is how long Run waits for in-flight jobs to finish after its
 	// context is cancelled. 0, the default, cancels them immediately.
 	DrainTimeout time.Duration
-	Handler      Handler
-	OnError      func(error)  // optional; receives job and reaper failures; must not block
-	OnMetric     func(Metric) // optional; receives counters and gauges; must not block
-	Redis        redis.UniversalClient
-	Retry        RetryPolicy // optional backoff for failed jobs
+	// MaintenanceJitter is the fraction of ReapInterval that the first
+	// maintenance tick is delayed by, in [0, 1]. 0, the default, starts
+	// immediately. A non-zero value de-synchronizes workers that start together.
+	MaintenanceJitter float64
+	Handler           Handler
+	OnError           func(error)  // optional; receives job and reaper failures; must not block
+	OnMetric          func(Metric) // optional; receives counters and gauges; must not block
+	Redis             redis.UniversalClient
+	Retry             RetryPolicy // optional backoff for failed jobs
 	// ReapInterval is how often expired leases are recovered; 0 = 10s.
 	ReapInterval  time.Duration
 	ReapBatchSize int // max expired jobs recovered per tick; 0 = 1000
@@ -668,11 +685,15 @@ type WorkerConfig struct {
 	// DrainTimeout is how long Run waits for in-flight jobs to finish after its
 	// context is cancelled. 0, the default, cancels them immediately.
 	DrainTimeout time.Duration
-	Redis        redis.UniversalClient
-	Handler      Handler
-	OnError      func(error)  // optional; receives job and reaper failures; must not block
-	OnMetric     func(Metric) // optional; receives counters and gauges; must not block
-	Retry        RetryPolicy  // optional backoff for failed jobs
+	// MaintenanceJitter is the fraction of ReapInterval that the first
+	// maintenance tick is delayed by, in [0, 1]. 0, the default, starts
+	// immediately. A non-zero value de-synchronizes workers that start together.
+	MaintenanceJitter float64
+	Redis             redis.UniversalClient
+	Handler           Handler
+	OnError           func(error)  // optional; receives job and reaper failures; must not block
+	OnMetric          func(Metric) // optional; receives counters and gauges; must not block
+	Retry             RetryPolicy  // optional backoff for failed jobs
 	// ReapInterval is how often expired leases are recovered; 0 = 10s.
 	ReapInterval  time.Duration
 	ReapBatchSize int // max expired jobs recovered per tick; 0 = 1000
@@ -730,6 +751,10 @@ func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 		return nil, fmt.Errorf("xeyqor: drain timeout must not be negative: %s", cfg.DrainTimeout)
 	}
 
+	if cfg.MaintenanceJitter < 0 || cfg.MaintenanceJitter > 1 {
+		return nil, fmt.Errorf("xeyqor: maintenance jitter must be between 0 and 1: %g", cfg.MaintenanceJitter)
+	}
+
 	lease, renewal, err := leaseConfig(cfg.LeaseDuration, cfg.LeaseRenewal)
 	if err != nil {
 		return nil, err
@@ -753,6 +778,7 @@ func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 		LeaseRenewal:       cfg.LeaseRenewal,
 		JobTimeout:         cfg.JobTimeout,
 		DrainTimeout:       cfg.DrainTimeout,
+		MaintenanceJitter:  cfg.MaintenanceJitter,
 		Redis:              cfg.Redis,
 		Handler:            cfg.Handler,
 		OnError:            cfg.OnError,
@@ -1000,6 +1026,21 @@ func (w *Worker) release(ctx context.Context, job Job) error {
 }
 
 func (w *Worker) maintenanceLoop(ctx context.Context, reapInterval, promoteInterval time.Duration) {
+	// Offset the first tick so workers that start together do not scan in
+	// lockstep for their whole lifetime.
+	if w.MaintenanceJitter > 0 {
+		offset := time.Duration(rand.Float64() * w.MaintenanceJitter * float64(reapInterval))
+		if offset > 0 {
+			timer := time.NewTimer(offset)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}
+
 	reapTicker := time.NewTicker(reapInterval)
 	defer reapTicker.Stop()
 
@@ -1433,6 +1474,9 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 	if w.DrainTimeout < 0 {
 		return fmt.Errorf("xeyqor: drain timeout must not be negative: %s", w.DrainTimeout)
+	}
+	if w.MaintenanceJitter < 0 || w.MaintenanceJitter > 1 {
+		return fmt.Errorf("xeyqor: maintenance jitter must be between 0 and 1: %g", w.MaintenanceJitter)
 	}
 
 	if err := w.Retry.validate(); err != nil {

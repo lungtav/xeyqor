@@ -171,3 +171,49 @@ func TestRunPromotesDueRetry(t *testing.T) {
 		t.Fatalf("Run returned %v, want context.Canceled", err)
 	}
 }
+
+func TestRetryPolicyJitterStaysInBounds(t *testing.T) {
+	policy := RetryPolicy{Backoff: BackoffConstant, BaseDelayMs: 1000, Jitter: 0.5}
+	for i := 0; i < 200; i++ {
+		if got := policy.delay(1); got < 500 || got > 1000 {
+			t.Fatalf("delay = %d, want within [500, 1000]", got)
+		}
+	}
+
+	full := RetryPolicy{Backoff: BackoffConstant, BaseDelayMs: 1000, Jitter: 1}
+	for i := 0; i < 200; i++ {
+		if got := full.delay(1); got < 0 || got > 1000 {
+			t.Fatalf("delay = %d, want within [0, 1000]", got)
+		}
+	}
+}
+
+func TestRetryPolicyJitterDoesNotExceedCap(t *testing.T) {
+	policy := RetryPolicy{
+		Backoff:     BackoffExponential,
+		BaseDelayMs: 10_000,
+		MaxDelayMs:  1000,
+		Jitter:      0.5,
+	}
+	for i := 0; i < 200; i++ {
+		if got := policy.delay(10); got < 500 || got > 1000 {
+			t.Fatalf("delay = %d, want within [500, 1000]", got)
+		}
+	}
+}
+
+func TestRetryPolicyJitterZeroIsExact(t *testing.T) {
+	policy := RetryPolicy{Backoff: BackoffExponential, BaseDelayMs: 250}
+	if got := policy.delay(3); got != 1000 {
+		t.Fatalf("delay = %d, want 1000", got)
+	}
+}
+
+func TestRetryPolicyJitterValidation(t *testing.T) {
+	for _, jitter := range []float64{-0.1, 1.1} {
+		policy := RetryPolicy{Backoff: BackoffConstant, BaseDelayMs: 1, Jitter: jitter}
+		if err := policy.validate(); err == nil {
+			t.Fatalf("jitter %v accepted, want error", jitter)
+		}
+	}
+}

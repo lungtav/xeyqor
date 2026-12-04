@@ -72,6 +72,8 @@ worker, err := xeyqor.NewWorker(ctx, xeyqor.WorkerConfig{
 	JobTimeout: 5 * time.Minute,
 	// Optional. Zero, the default, cancels in-flight jobs at once.
 	DrainTimeout: 30 * time.Second,
+	// Optional. Zero, the default, starts maintenance immediately.
+	MaintenanceJitter: 0.2,
 	// Optional. Defaults: 10s interval, 1000 jobs per tick.
 	ReapInterval:  10 * time.Second,
 	ReapBatchSize: 1000,
@@ -80,6 +82,7 @@ worker, err := xeyqor.NewWorker(ctx, xeyqor.WorkerConfig{
 		Backoff:     xeyqor.BackoffExponential,
 		BaseDelayMs: 500,
 		MaxDelayMs:  60_000,
+		Jitter:      0.5, // spread retries over the lower half of each delay
 	},
 	// Optional. Zero, the default, keeps finished jobs forever.
 	CompletedRetention: 24 * time.Hour,
@@ -145,6 +148,12 @@ means no cap. A delayed job waits in the `retry` sorted set and is moved back to
 `pending` once due. The reaper uses the same policy when it recovers a crashed
 job.
 
+`Retry.Jitter` spreads delays so a batch of failures does not retry in lockstep.
+It is a fraction in `[0, 1]`: `0.5` picks uniformly from the lower half of each
+delay, and `1` picks from zero up to the full delay. Jitter only shortens a
+delay, so `MaxDelayMs` remains an upper bound. `0`, the default, keeps delays
+exact.
+
 A handler can mark a failure as permanent, for errors that will never succeed on
 retry:
 
@@ -181,6 +190,11 @@ every `ReapInterval` (default 10s) and recovers at most `ReapBatchSize` jobs per
 tick (default 1000). A recovered job is requeued, or dead-lettered if it had no
 attempts left. A crash consumes the attempt because it was counted at claim;
 only a graceful release refunds it.
+
+Because every worker runs maintenance, workers that start together would scan in
+lockstep. `MaintenanceJitter` delays each worker's first maintenance tick by a
+random fraction of `ReapInterval` (in `[0, 1]`), spreading the scans out. `0`,
+the default, starts immediately.
 
 `OnError` receives job failures: handler errors, panics, and failed completion,
 retry or release transitions. Each one is a `*xeyqor.JobError`, which carries

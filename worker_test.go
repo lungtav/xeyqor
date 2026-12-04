@@ -105,6 +105,24 @@ func TestNewWorker(t *testing.T) {
 		{
 			name: "configured drain timeout", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, DrainTimeout: 30 * time.Second}, concurrencyWanted: 1, wantErr: false,
 		},
+		{
+			name: "negative maintenance jitter", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, MaintenanceJitter: -0.1}, concurrencyWanted: 0, wantErr: true,
+		},
+		{
+			name: "maintenance jitter above one", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, MaintenanceJitter: 1.5}, concurrencyWanted: 0, wantErr: true,
+		},
+		{
+			name: "configured maintenance jitter", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, MaintenanceJitter: 0.5}, concurrencyWanted: 1, wantErr: false,
+		},
+		{
+			name: "negative retry jitter", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, Retry: xeyqor.RetryPolicy{Backoff: xeyqor.BackoffConstant, BaseDelayMs: 1, Jitter: -0.1}}, concurrencyWanted: 0, wantErr: true,
+		},
+		{
+			name: "retry jitter above one", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, Retry: xeyqor.RetryPolicy{Backoff: xeyqor.BackoffConstant, BaseDelayMs: 1, Jitter: 1.1}}, concurrencyWanted: 0, wantErr: true,
+		},
+		{
+			name: "configured retry jitter", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, Retry: xeyqor.RetryPolicy{Backoff: xeyqor.BackoffConstant, BaseDelayMs: 1, Jitter: 0.5}}, concurrencyWanted: 1, wantErr: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -155,5 +173,8 @@ func TestWorkerLeaseDefaults(t *testing.T) {
 	}
 	if worker.DrainTimeout != 0 {
 		t.Fatalf("drain timeout = %s, want 0", worker.DrainTimeout)
+	}
+	if worker.MaintenanceJitter != 0 {
+		t.Fatalf("maintenance jitter = %v, want 0", worker.MaintenanceJitter)
 	}
 }
