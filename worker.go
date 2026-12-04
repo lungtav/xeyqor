@@ -81,14 +81,16 @@ type Metric struct {
 
 // Metric names reported to OnMetric.
 const (
-	MetricJobsClaimed     = "jobs_claimed"
-	MetricJobsCompleted   = "jobs_completed"
-	MetricJobsRetried     = "jobs_retried"
-	MetricJobsDead        = "jobs_dead"
-	MetricJobsReaped      = "jobs_reaped"
-	MetricJobsReleased    = "jobs_released"
-	MetricJobsRemoved     = "jobs_removed"
-	MetricRetriesPromoted = "retries_promoted"
+	MetricJobsClaimed      = "jobs_claimed"
+	MetricJobsCompleted    = "jobs_completed"
+	MetricJobsRetried      = "jobs_retried"
+	MetricJobsDead         = "jobs_dead"
+	MetricJobsReaped       = "jobs_reaped"
+	MetricJobsReleased     = "jobs_released"
+	MetricJobsRemoved      = "jobs_removed"
+	MetricRetriesPromoted  = "retries_promoted"
+	MetricJobsTimedOut     = "jobs_timed_out"
+	MetricJobsTimeoutStuck = "jobs_timeout_stuck"
 
 	MetricPendingJobs          = "pending_jobs"
 	MetricRunningJobs          = "running_jobs"
@@ -627,11 +629,16 @@ type Worker struct {
 	// LeaseRenewal is how often a running job extends its lease. It must be
 	// positive and at most half of LeaseDuration. 0 = LeaseDuration / 3.
 	LeaseRenewal time.Duration
-	Handler      Handler
-	OnError      func(error)  // optional; receives job and reaper failures; must not block
-	OnMetric     func(Metric) // optional; receives counters and gauges; must not block
-	Redis        redis.UniversalClient
-	Retry        RetryPolicy // optional backoff for failed jobs
+	// JobTimeout bounds how long a handler may run. 0, the default, sets no
+	// deadline. A handler that honors its context is cancelled and retried at
+	// the deadline; one that ignores it is abandoned to the reaper, which may
+	// run the job again while the old handler is still going.
+	JobTimeout time.Duration
+	Handler    Handler
+	OnError    func(error)  // optional; receives job and reaper failures; must not block
+	OnMetric   func(Metric) // optional; receives counters and gauges; must not block
+	Redis      redis.UniversalClient
+	Retry      RetryPolicy // optional backoff for failed jobs
 	// ReapInterval is how often expired leases are recovered; 0 = 10s.
 	ReapInterval  time.Duration
 	ReapBatchSize int // max expired jobs recovered per tick; 0 = 1000
@@ -650,11 +657,16 @@ type WorkerConfig struct {
 	// LeaseRenewal is how often a running job extends its lease. It must be
 	// positive and at most half of LeaseDuration. 0 = LeaseDuration / 3.
 	LeaseRenewal time.Duration
-	Redis        redis.UniversalClient
-	Handler      Handler
-	OnError      func(error)  // optional; receives job and reaper failures; must not block
-	OnMetric     func(Metric) // optional; receives counters and gauges; must not block
-	Retry        RetryPolicy  // optional backoff for failed jobs
+	// JobTimeout bounds how long a handler may run. 0, the default, sets no
+	// deadline. A handler that honors its context is cancelled and retried at
+	// the deadline; one that ignores it is abandoned to the reaper, which may
+	// run the job again while the old handler is still going.
+	JobTimeout time.Duration
+	Redis      redis.UniversalClient
+	Handler    Handler
+	OnError    func(error)  // optional; receives job and reaper failures; must not block
+	OnMetric   func(Metric) // optional; receives counters and gauges; must not block
+	Retry      RetryPolicy  // optional backoff for failed jobs
 	// ReapInterval is how often expired leases are recovered; 0 = 10s.
 	ReapInterval  time.Duration
 	ReapBatchSize int // max expired jobs recovered per tick; 0 = 1000
@@ -704,6 +716,10 @@ func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 		return nil, fmt.Errorf("xeyqor: dead retention must not be negative: %s", cfg.DeadRetention)
 	}
 
+	if cfg.JobTimeout < 0 {
+		return nil, fmt.Errorf("xeyqor: job timeout must not be negative: %s", cfg.JobTimeout)
+	}
+
 	lease, renewal, err := leaseConfig(cfg.LeaseDuration, cfg.LeaseRenewal)
 	if err != nil {
 		return nil, err
@@ -725,6 +741,7 @@ func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 		Concurrency:        cfg.Concurrency,
 		LeaseDuration:      cfg.LeaseDuration,
 		LeaseRenewal:       cfg.LeaseRenewal,
+		JobTimeout:         cfg.JobTimeout,
 		Redis:              cfg.Redis,
 		Handler:            cfg.Handler,
 		OnError:            cfg.OnError,
@@ -1141,7 +1158,15 @@ func (w *Worker) process(ctx context.Context, job Job) error {
 		return errors.New("xeyqor: job has an invalid fencing token")
 	}
 
-	handlerCtx, stopHandler := context.WithCancel(ctx)
+	var (
+		handlerCtx  context.Context
+		stopHandler context.CancelFunc
+	)
+	if w.JobTimeout > 0 {
+		handlerCtx, stopHandler = context.WithTimeout(ctx, w.JobTimeout)
+	} else {
+		handlerCtx, stopHandler = context.WithCancel(ctx)
+	}
 	defer stopHandler()
 
 	heartbeatCtx, stopHeartbeat := context.WithCancel(ctx)
@@ -1174,11 +1199,41 @@ func (w *Worker) process(ctx context.Context, job Job) error {
 		handlerDone <- w.Handler(handlerCtx, job)
 	}()
 
+	// A cancelled handler gets a short window to return before it is abandoned.
+	// The window scales down with the timeout so small values stay responsive.
+	var abandon <-chan time.Time
+	if w.JobTimeout > 0 {
+		timer := time.NewTimer(w.JobTimeout + min(time.Second, w.JobTimeout))
+		defer timer.Stop()
+		abandon = timer.C
+	}
+
 	var (
 		handlerErr       error
 		heartbeatErr     error
 		heartbeatRunning = true
+		abandoned        bool
 	)
+
+	// Lease renewal stops only after the outcome has been written.
+	stopBeat := func() {
+		if !heartbeatRunning {
+			return
+		}
+		heartbeatRunning = false
+		stopHeartbeat()
+		<-heartbeatDone
+	}
+	defer stopBeat()
+
+	// Wait for the handler, but never forever once it has been cancelled.
+	waitHandler := func() {
+		select {
+		case handlerErr = <-handlerDone:
+		case <-abandon:
+			abandoned = true
+		}
+	}
 
 	select {
 	case handlerErr = <-handlerDone:
@@ -1187,20 +1242,21 @@ func (w *Worker) process(ctx context.Context, job Job) error {
 
 	case heartbeatErr = <-heartbeatDone:
 		heartbeatRunning = false
-		// Stop the handler and wait: no work may outlive this job.
+		// Stop the handler and wait, but do not wait forever.
 		stopHandler()
-		handlerErr = <-handlerDone
+		waitHandler()
+
+	case <-abandon:
+		abandoned = true
 	}
 
-	// Lease renewal stops only after the outcome has been written.
-	stopBeat := func() {
-		if !heartbeatRunning {
-			return
-		}
-		stopHeartbeat()
-		<-heartbeatDone
+	if abandoned {
+		w.emit(MetricJobsTimeoutStuck, MetricCounter, 1)
+		stopBeat()
+		// The job stays in running with its lease. Stopping the heartbeat lets
+		// the lease expire, and the reaper recovers it like a crashed job.
+		return fmt.Errorf("xeyqor: job %s exceeded %s and did not return", job.ID, w.JobTimeout)
 	}
-	defer stopBeat()
 
 	// A handler can succeed at the same moment the heartbeat stops. Record that
 	// success rather than losing it.
@@ -1224,6 +1280,12 @@ func (w *Worker) process(ctx context.Context, job Job) error {
 		}
 		// The job went back to pending cleanly, so there is nothing to report.
 		return nil
+	}
+
+	// The handler honored its deadline and returned. This is a normal failure,
+	// so it still counts against the retry budget.
+	if errors.Is(handlerErr, context.DeadlineExceeded) {
+		w.emit(MetricJobsTimedOut, MetricCounter, 1)
 	}
 
 	// The heartbeat failing no longer means the job is lost: retry revalidates
@@ -1354,6 +1416,10 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 	w.LeaseDuration = lease
 	w.LeaseRenewal = renewal
+
+	if w.JobTimeout < 0 {
+		return fmt.Errorf("xeyqor: job timeout must not be negative: %s", w.JobTimeout)
+	}
 
 	if err := w.Retry.validate(); err != nil {
 		return err

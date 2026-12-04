@@ -64,6 +64,8 @@ worker, err := xeyqor.NewWorker(ctx, xeyqor.WorkerConfig{
 	// Optional. Defaults: a 30s lease renewed every 10s.
 	LeaseDuration: 30 * time.Second,
 	LeaseRenewal:  10 * time.Second,
+	// Optional. Zero, the default, sets no handler deadline.
+	JobTimeout: 5 * time.Minute,
 	// Optional. Defaults: 10s interval, 1000 jobs per tick.
 	ReapInterval:  10 * time.Second,
 	ReapBatchSize: 1000,
@@ -104,6 +106,16 @@ crashed worker's job. `LeaseRenewal` is how often a running job extends that
 lease. The renewal must be positive and at most half the lease, so one slow
 heartbeat cannot let the lease expire while the handler is still running. Zero
 defaults to a 30s lease renewed every 10s (`LeaseDuration / 3`).
+
+`JobTimeout` bounds how long a handler may run. Zero, the default, sets no
+deadline. When set, the handler's context is cancelled at the deadline and the
+run counts as a normal failure: it is retried or dead-lettered like any other
+error. Go cannot forcibly stop a goroutine, so this is cooperative. If the
+handler ignores its context and has not returned shortly after the deadline, the
+worker abandons it: the slot is freed, the lease is no longer renewed, and the
+reaper recovers the job once the lease expires. That may run the job again while
+the old handler is still going, so handlers must honor `ctx` and pass it to
+every blocking call.
 
 A job whose handler fails or panics is requeued and counted against
 `MaxRetries`, which is the number of retries after the first attempt; `0`
@@ -193,6 +205,8 @@ absolute current value; store it as-is.
 | `jobs_released` | an in-flight job is returned on shutdown |
 | `jobs_removed` | retention deletes a finished job |
 | `retries_promoted` | due retries move back to `pending` |
+| `jobs_timed_out` | a handler returned after its deadline |
+| `jobs_timeout_stuck` | a handler ignored its deadline and was abandoned |
 
 Gauges are sampled on the maintenance tick, at most once a second:
 `pending_jobs`, `running_jobs`, `completed_jobs`, `dead_jobs`, `retry_jobs`,
