@@ -62,6 +62,43 @@ func (e *ReaperError) Error() string {
 
 func (e *ReaperError) Unwrap() error { return e.Err }
 
+// MetricKind distinguishes a cumulative counter from a current-value gauge.
+type MetricKind string
+
+const (
+	MetricCounter MetricKind = "counter"
+	MetricGauge   MetricKind = "gauge"
+)
+
+// Metric is one observation reported to OnMetric. A counter is a positive
+// increment: add Value to the running total. A gauge is an absolute current
+// value: store Value as-is.
+type Metric struct {
+	Name  string
+	Kind  MetricKind
+	Value float64
+}
+
+// Metric names reported to OnMetric.
+const (
+	MetricJobsClaimed     = "jobs_claimed"
+	MetricJobsCompleted   = "jobs_completed"
+	MetricJobsRetried     = "jobs_retried"
+	MetricJobsDead        = "jobs_dead"
+	MetricJobsReaped      = "jobs_reaped"
+	MetricJobsReleased    = "jobs_released"
+	MetricJobsRemoved     = "jobs_removed"
+	MetricRetriesPromoted = "retries_promoted"
+
+	MetricPendingJobs          = "pending_jobs"
+	MetricRunningJobs          = "running_jobs"
+	MetricCompletedJobs        = "completed_jobs"
+	MetricDeadJobs             = "dead_jobs"
+	MetricRetryJobs            = "retry_jobs"
+	MetricNotifications        = "notifications"
+	MetricOldestPendingSeconds = "oldest_pending_seconds"
+)
+
 type BackoffType string
 
 const (
@@ -589,13 +626,15 @@ type Worker struct {
 	LeaseDuration time.Duration
 	// LeaseRenewal is how often a running job extends its lease. It must be
 	// positive and at most half of LeaseDuration. 0 = LeaseDuration / 3.
-	LeaseRenewal  time.Duration
-	Handler       Handler
-	OnError       func(error) // optional; receives job and reaper failures; must not block
-	Redis         redis.UniversalClient
-	Retry         RetryPolicy   // optional backoff for failed jobs
-	ReapInterval  time.Duration // how often expired leases are recovered; 0 = 10s
-	ReapBatchSize int           // max expired jobs recovered per tick; 0 = 1000
+	LeaseRenewal time.Duration
+	Handler      Handler
+	OnError      func(error)  // optional; receives job and reaper failures; must not block
+	OnMetric     func(Metric) // optional; receives counters and gauges; must not block
+	Redis        redis.UniversalClient
+	Retry        RetryPolicy // optional backoff for failed jobs
+	// ReapInterval is how often expired leases are recovered; 0 = 10s.
+	ReapInterval  time.Duration
+	ReapBatchSize int // max expired jobs recovered per tick; 0 = 1000
 	// CompletedRetention and DeadRetention bound how long finished jobs are
 	// kept. 0, the default, retains them forever.
 	CompletedRetention time.Duration
@@ -610,13 +649,15 @@ type WorkerConfig struct {
 	LeaseDuration time.Duration
 	// LeaseRenewal is how often a running job extends its lease. It must be
 	// positive and at most half of LeaseDuration. 0 = LeaseDuration / 3.
-	LeaseRenewal  time.Duration
-	Redis         redis.UniversalClient
-	Handler       Handler
-	OnError       func(error)   // optional; receives job and reaper failures; must not block
-	Retry         RetryPolicy   // optional backoff for failed jobs
-	ReapInterval  time.Duration // how often expired leases are recovered; 0 = 10s
-	ReapBatchSize int           // max expired jobs recovered per tick; 0 = 1000
+	LeaseRenewal time.Duration
+	Redis        redis.UniversalClient
+	Handler      Handler
+	OnError      func(error)  // optional; receives job and reaper failures; must not block
+	OnMetric     func(Metric) // optional; receives counters and gauges; must not block
+	Retry        RetryPolicy  // optional backoff for failed jobs
+	// ReapInterval is how often expired leases are recovered; 0 = 10s.
+	ReapInterval  time.Duration
+	ReapBatchSize int // max expired jobs recovered per tick; 0 = 1000
 	// CompletedRetention and DeadRetention bound how long finished jobs are
 	// kept. 0, the default, retains them forever.
 	CompletedRetention time.Duration
@@ -687,6 +728,7 @@ func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 		Redis:              cfg.Redis,
 		Handler:            cfg.Handler,
 		OnError:            cfg.OnError,
+		OnMetric:           cfg.OnMetric,
 		Retry:              cfg.Retry,
 		ReapInterval:       cfg.ReapInterval,
 		ReapBatchSize:      cfg.ReapBatchSize,
@@ -762,6 +804,7 @@ func (w *Worker) tryClaim(ctx context.Context, workerID string) (Job, bool, erro
 	job.FencingToken = fencingToken
 	job.WorkerID = workerID
 
+	w.emit(MetricJobsClaimed, MetricCounter, 1)
 	return job, true, nil
 }
 
@@ -834,6 +877,7 @@ func (w *Worker) complete(ctx context.Context, jobID, workerID string, fencingTo
 		return fmt.Errorf("xeyqor: unexpected complete result: %d", count)
 	}
 
+	w.emit(MetricJobsCompleted, MetricCounter, 1)
 	return nil
 }
 
@@ -880,7 +924,11 @@ func (w *Worker) finish(ctx context.Context, job Job, permanent bool) error {
 	switch count {
 	case 0:
 		return errors.New("xeyqor: job retry rejected: ownership or lease validation failed")
-	case 1, 2:
+	case 1:
+		w.emit(MetricJobsRetried, MetricCounter, 1)
+		return nil
+	case 2:
+		w.emit(MetricJobsDead, MetricCounter, 1)
 		return nil
 	default:
 		return fmt.Errorf("xeyqor: unexpected retry result: %d", count)
@@ -916,6 +964,7 @@ func (w *Worker) release(ctx context.Context, job Job) error {
 	case 0:
 		return errors.New("xeyqor: job release rejected: ownership validation failed")
 	case 1:
+		w.emit(MetricJobsReleased, MetricCounter, 1)
 		return nil
 	default:
 		return fmt.Errorf("xeyqor: unexpected release result: %d", count)
@@ -944,6 +993,7 @@ func (w *Worker) maintenanceLoop(ctx context.Context, reapInterval, promoteInter
 			if err := w.cleanupOnce(ctx); err != nil && ctx.Err() == nil {
 				w.report(err)
 			}
+			w.observeGauges(ctx)
 		}
 	}
 }
@@ -956,6 +1006,9 @@ func (w *Worker) promoteOnce(ctx context.Context) (int64, error) {
 	moved, err := promoteScript.Run(ctx, w.Redis, keys, promoteBatchSize).Int64()
 	if err != nil {
 		return 0, &ReaperError{Err: fmt.Errorf("promote retries: %w", err)}
+	}
+	if moved > 0 {
+		w.emit(MetricRetriesPromoted, MetricCounter, float64(moved))
 	}
 	return moved, nil
 }
@@ -983,9 +1036,12 @@ func (w *Worker) cleanupOnce(ctx context.Context) error {
 func (w *Worker) cleanupList(ctx context.Context, prefix, list, timestampField string, retention time.Duration) error {
 	keys := []string{prefix + list}
 
-	_, err := cleanupScript.Run(ctx, w.Redis, keys, prefix, timestampField, retention.Milliseconds(), retentionBatchSize).Int64()
+	removed, err := cleanupScript.Run(ctx, w.Redis, keys, prefix, timestampField, retention.Milliseconds(), retentionBatchSize).Int64()
 	if err != nil {
 		return &ReaperError{Err: fmt.Errorf("cleanup %s: %w", list, err)}
+	}
+	if removed > 0 {
+		w.emit(MetricJobsRemoved, MetricCounter, float64(removed))
 	}
 	return nil
 }
@@ -1060,7 +1116,14 @@ func (w *Worker) reapJob(ctx context.Context, prefix, jobID string) error {
 	}
 
 	switch count {
-	case 0, 1, 2:
+	case 0:
+		return nil
+	case 1:
+		w.emit(MetricJobsReaped, MetricCounter, 1)
+		return nil
+	case 2:
+		w.emit(MetricJobsReaped, MetricCounter, 1)
+		w.emit(MetricJobsDead, MetricCounter, 1)
 		return nil
 	default:
 		return &JobError{JobID: jobID, Err: fmt.Errorf("unexpected reap result: %d", count)}
@@ -1181,6 +1244,83 @@ func (w *Worker) report(err error) {
 	if w.OnError != nil {
 		w.OnError(err)
 	}
+}
+
+// emit reports one observation. OnMetric must be safe for concurrent calls.
+func (w *Worker) emit(name string, kind MetricKind, value float64) {
+	if w.OnMetric == nil {
+		return
+	}
+	w.OnMetric(Metric{Name: name, Kind: kind, Value: value})
+}
+
+// observeGauges samples the queue's current sizes. It is best effort: a failed
+// read is skipped rather than reported, so a Redis hiccup cannot turn into a
+// stream of errors.
+func (w *Worker) observeGauges(ctx context.Context) {
+	if w.OnMetric == nil {
+		return
+	}
+
+	prefix := "xeyqor:{" + w.Name + "}:"
+	gauges := []struct {
+		key  string
+		name string
+		zset bool
+	}{
+		{key: "pending", name: MetricPendingJobs},
+		{key: "running", name: MetricRunningJobs},
+		{key: "completed", name: MetricCompletedJobs},
+		{key: "dead", name: MetricDeadJobs},
+		{key: "retry", name: MetricRetryJobs, zset: true},
+		{key: "notifications", name: MetricNotifications},
+	}
+
+	var pending int64
+	for _, g := range gauges {
+		var n int64
+		var err error
+		if g.zset {
+			n, err = w.Redis.ZCard(ctx, prefix+g.key).Result()
+		} else {
+			n, err = w.Redis.LLen(ctx, prefix+g.key).Result()
+		}
+		if err != nil {
+			continue
+		}
+		if g.name == MetricPendingJobs {
+			pending = n
+		}
+		w.emit(g.name, MetricGauge, float64(n))
+	}
+
+	if pending == 0 {
+		w.emit(MetricOldestPendingSeconds, MetricGauge, 0)
+		return
+	}
+	// The oldest pending job sits at the tail. Its age, from enqueue, shows
+	// starvation that a depth gauge cannot.
+	oldestID, err := w.Redis.LIndex(ctx, prefix+"pending", -1).Result()
+	if err != nil {
+		return
+	}
+	raw, err := w.Redis.HGet(ctx, prefix+"job:"+oldestID, "enqueued_at").Result()
+	if err != nil {
+		return
+	}
+	enqueuedAt, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || enqueuedAt <= 0 {
+		return
+	}
+	now, err := w.Redis.Time(ctx).Result()
+	if err != nil {
+		return
+	}
+	age := now.UnixMilli() - enqueuedAt
+	if age < 0 {
+		age = 0
+	}
+	w.emit(MetricOldestPendingSeconds, MetricGauge, float64(age)/1000)
 }
 
 func (w *Worker) Run(ctx context.Context) error {

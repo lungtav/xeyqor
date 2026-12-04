@@ -82,6 +82,9 @@ worker, err := xeyqor.NewWorker(ctx, xeyqor.WorkerConfig{
 	OnError: func(err error) { // optional
 		slog.Error("job failed", "err", err)
 	},
+	OnMetric: func(m xeyqor.Metric) { // optional
+		// forward counters and gauges to your metrics library
+	},
 })
 if err != nil {
 	return err
@@ -159,6 +162,43 @@ the job ID and unwraps to the handler's error. Reaper failures that are not tied
 to one job, such as a failed lease scan, arrive as `*xeyqor.ReaperError`. `Run`
 only returns worker-level failures (configuration, claim, shutdown), so the two
 never mix.
+
+## Metrics
+
+`OnMetric`, when set, receives counters and gauges describing queue activity. It
+is called from worker goroutines, so it must be safe for concurrent use and must
+not block.
+
+```go
+worker.OnMetric = func(m xeyqor.Metric) {
+	switch m.Kind {
+	case xeyqor.MetricCounter:
+		counters.Get(m.Name).Add(m.Value)
+	case xeyqor.MetricGauge:
+		gauges.Get(m.Name).Set(m.Value)
+	}
+}
+```
+
+A counter is a positive increment; add it to a running total. A gauge is an
+absolute current value; store it as-is.
+
+| Counter | Reported when |
+| --- | --- |
+| `jobs_claimed` | a worker claims a job |
+| `jobs_completed` | a job finishes successfully |
+| `jobs_retried` | a failed job is requeued |
+| `jobs_dead` | a job is dead-lettered |
+| `jobs_reaped` | a crashed job is recovered |
+| `jobs_released` | an in-flight job is returned on shutdown |
+| `jobs_removed` | retention deletes a finished job |
+| `retries_promoted` | due retries move back to `pending` |
+
+Gauges are sampled on the maintenance tick, at most once a second:
+`pending_jobs`, `running_jobs`, `completed_jobs`, `dead_jobs`, `retry_jobs`,
+`notifications`, and `oldest_pending_seconds` (the age of the oldest pending
+job, measured from enqueue). The last one exposes starvation that queue depth
+alone hides.
 
 ## Redis keys
 

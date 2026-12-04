@@ -19,6 +19,7 @@ type Job struct {
 	MaxRetries     int64  `redis:"max_retries"` //maximum additional executions allowed after the initial execution.
 	Attempts       int64  `redis:"attempts"`
 	Status         string `redis:"status"`       // pending, running, completed, or dead.
+	EnqueuedAt     int64  `redis:"enqueued_at"`  // Unix milliseconds.
 	CompletedAt    int64  `redis:"completed_at"` // Unix milliseconds.
 	DeadAt         int64  `redis:"dead_at"`      // Unix milliseconds.
 	IdempotencyKey string `redis:"idempotency_key"`
@@ -64,7 +65,10 @@ var enqueueScript = redis.NewScript(
 		return "exists"
 	end
 
-	redis.call("HSET", job, "id", job_id, "description", job_desc, "fencing_token", job_fencing_token, "worker_id", job_worker_id, "attempts", job_attempts, "max_retries", job_retries, "status", "pending", "idempotency_key", job_idempotency_key)
+	local t = redis.call("TIME")
+	local enqueued_at = (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
+
+	redis.call("HSET", job, "id", job_id, "description", job_desc, "fencing_token", job_fencing_token, "worker_id", job_worker_id, "attempts", job_attempts, "max_retries", job_retries, "status", "pending", "enqueued_at", enqueued_at, "idempotency_key", job_idempotency_key)
 
 	redis.call("LPUSH", pending, job_id)
 
