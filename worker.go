@@ -634,11 +634,14 @@ type Worker struct {
 	// the deadline; one that ignores it is abandoned to the reaper, which may
 	// run the job again while the old handler is still going.
 	JobTimeout time.Duration
-	Handler    Handler
-	OnError    func(error)  // optional; receives job and reaper failures; must not block
-	OnMetric   func(Metric) // optional; receives counters and gauges; must not block
-	Redis      redis.UniversalClient
-	Retry      RetryPolicy // optional backoff for failed jobs
+	// DrainTimeout is how long Run waits for in-flight jobs to finish after its
+	// context is cancelled. 0, the default, cancels them immediately.
+	DrainTimeout time.Duration
+	Handler      Handler
+	OnError      func(error)  // optional; receives job and reaper failures; must not block
+	OnMetric     func(Metric) // optional; receives counters and gauges; must not block
+	Redis        redis.UniversalClient
+	Retry        RetryPolicy // optional backoff for failed jobs
 	// ReapInterval is how often expired leases are recovered; 0 = 10s.
 	ReapInterval  time.Duration
 	ReapBatchSize int // max expired jobs recovered per tick; 0 = 1000
@@ -662,11 +665,14 @@ type WorkerConfig struct {
 	// the deadline; one that ignores it is abandoned to the reaper, which may
 	// run the job again while the old handler is still going.
 	JobTimeout time.Duration
-	Redis      redis.UniversalClient
-	Handler    Handler
-	OnError    func(error)  // optional; receives job and reaper failures; must not block
-	OnMetric   func(Metric) // optional; receives counters and gauges; must not block
-	Retry      RetryPolicy  // optional backoff for failed jobs
+	// DrainTimeout is how long Run waits for in-flight jobs to finish after its
+	// context is cancelled. 0, the default, cancels them immediately.
+	DrainTimeout time.Duration
+	Redis        redis.UniversalClient
+	Handler      Handler
+	OnError      func(error)  // optional; receives job and reaper failures; must not block
+	OnMetric     func(Metric) // optional; receives counters and gauges; must not block
+	Retry        RetryPolicy  // optional backoff for failed jobs
 	// ReapInterval is how often expired leases are recovered; 0 = 10s.
 	ReapInterval  time.Duration
 	ReapBatchSize int // max expired jobs recovered per tick; 0 = 1000
@@ -720,6 +726,10 @@ func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 		return nil, fmt.Errorf("xeyqor: job timeout must not be negative: %s", cfg.JobTimeout)
 	}
 
+	if cfg.DrainTimeout < 0 {
+		return nil, fmt.Errorf("xeyqor: drain timeout must not be negative: %s", cfg.DrainTimeout)
+	}
+
 	lease, renewal, err := leaseConfig(cfg.LeaseDuration, cfg.LeaseRenewal)
 	if err != nil {
 		return nil, err
@@ -742,6 +752,7 @@ func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 		LeaseDuration:      cfg.LeaseDuration,
 		LeaseRenewal:       cfg.LeaseRenewal,
 		JobTimeout:         cfg.JobTimeout,
+		DrainTimeout:       cfg.DrainTimeout,
 		Redis:              cfg.Redis,
 		Handler:            cfg.Handler,
 		OnError:            cfg.OnError,
@@ -1420,6 +1431,9 @@ func (w *Worker) Run(ctx context.Context) error {
 	if w.JobTimeout < 0 {
 		return fmt.Errorf("xeyqor: job timeout must not be negative: %s", w.JobTimeout)
 	}
+	if w.DrainTimeout < 0 {
+		return fmt.Errorf("xeyqor: drain timeout must not be negative: %s", w.DrainTimeout)
+	}
 
 	if err := w.Retry.validate(); err != nil {
 		return err
@@ -1438,6 +1452,12 @@ func (w *Worker) Run(ctx context.Context) error {
 		<-maintenanceDone
 	}()
 
+	// Handlers run under workCtx so shutdown can stop claiming immediately
+	// while letting in-flight jobs finish. Values are kept; cancellation is
+	// ours to trigger.
+	workCtx, stopWork := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopWork()
+
 	workerID := uuid.NewString()
 
 	semaphore := make(chan struct{}, w.Concurrency)
@@ -1447,18 +1467,16 @@ func (w *Worker) Run(ctx context.Context) error {
 		select {
 		case semaphore <- struct{}{}:
 		case <-ctx.Done():
-			wg.Wait()
-			return ctx.Err()
+			return w.drain(ctx, &wg, stopWork)
 		}
 
 		job, err := w.claim(ctx, workerID)
 		if err != nil {
 			<-semaphore
-			wg.Wait()
-
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return w.drain(ctx, &wg, stopWork)
 			}
+			wg.Wait()
 			return err
 		}
 
@@ -1468,9 +1486,39 @@ func (w *Worker) Run(ctx context.Context) error {
 			defer wg.Done()
 			defer func() { <-semaphore }()
 
-			if err := w.process(ctx, job); err != nil {
+			if err := w.process(workCtx, job); err != nil {
 				w.report(&JobError{JobID: job.ID, Err: err})
 			}
 		}(job)
 	}
+}
+
+// drain stops accepting work and waits for in-flight jobs. With DrainTimeout
+// zero it cancels them immediately; otherwise it gives them the full window,
+// then cancels whatever is left. Handlers must honor their context for the
+// hard stop to take effect.
+func (w *Worker) drain(ctx context.Context, wg *sync.WaitGroup, stopWork context.CancelFunc) error {
+	if w.DrainTimeout <= 0 {
+		stopWork()
+		wg.Wait()
+		return ctx.Err()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	timer := time.NewTimer(w.DrainTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+	case <-timer.C:
+		// The window closed: cancel the handlers, then wait for them to unwind.
+		stopWork()
+		<-done
+	}
+	return ctx.Err()
 }

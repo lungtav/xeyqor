@@ -66,6 +66,8 @@ worker, err := xeyqor.NewWorker(ctx, xeyqor.WorkerConfig{
 	LeaseRenewal:  10 * time.Second,
 	// Optional. Zero, the default, sets no handler deadline.
 	JobTimeout: 5 * time.Minute,
+	// Optional. Zero, the default, cancels in-flight jobs at once.
+	DrainTimeout: 30 * time.Second,
 	// Optional. Defaults: 10s interval, 1000 jobs per tick.
 	ReapInterval:  10 * time.Second,
 	ReapBatchSize: 1000,
@@ -116,6 +118,14 @@ worker abandons it: the slot is freed, the lease is no longer renewed, and the
 reaper recovers the job once the lease expires. That may run the job again while
 the old handler is still going, so handlers must honor `ctx` and pass it to
 every blocking call.
+
+`DrainTimeout` controls what happens to running jobs when `Run`'s context is
+cancelled. Zero, the default, cancels them immediately and returns their jobs to
+`pending` with the attempt refunded. A positive value stops new claims at once
+but lets in-flight jobs finish for up to that long. A job that finishes during
+the window is recorded normally; one still running at the deadline is cancelled
+and released. Handlers must honor `ctx` for the deadline to take effect, and the
+process's own shutdown grace period must be longer than `DrainTimeout`.
 
 A job whose handler fails or panics is requeued and counted against
 `MaxRetries`, which is the number of retries after the first attempt; `0`

@@ -99,6 +99,12 @@ func TestNewWorker(t *testing.T) {
 		{
 			name: "configured job timeout", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, JobTimeout: time.Minute}, concurrencyWanted: 1, wantErr: false,
 		},
+		{
+			name: "negative drain timeout", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, DrainTimeout: -time.Second}, concurrencyWanted: 0, wantErr: true,
+		},
+		{
+			name: "configured drain timeout", cfg: xeyqor.WorkerConfig{Name: "emails", Redis: rdb, Handler: workerHandler, Concurrency: 1, DrainTimeout: 30 * time.Second}, concurrencyWanted: 1, wantErr: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -146,5 +152,8 @@ func TestWorkerLeaseDefaults(t *testing.T) {
 	}
 	if worker.JobTimeout != 0 {
 		t.Fatalf("job timeout = %s, want 0", worker.JobTimeout)
+	}
+	if worker.DrainTimeout != 0 {
+		t.Fatalf("drain timeout = %s, want 0", worker.DrainTimeout)
 	}
 }
