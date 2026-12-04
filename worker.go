@@ -689,9 +689,9 @@ func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 		return nil, errors.New("xeyqor: redis client is required")
 	}
 
-	//confirm queue name is provided
-	if cfg.Name == "" {
-		return nil, errors.New("xeyqor: queue name is required")
+	//confirm queue name is provided and usable as a key segment
+	if err := validateQueueName(cfg.Name); err != nil {
+		return nil, err
 	}
 
 	if cfg.Concurrency < 0 {

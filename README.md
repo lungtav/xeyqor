@@ -45,6 +45,10 @@ jobID, err := queue.Add(ctx, xeyqor.Job{
 })
 ```
 
+The queue name must be 1–64 characters from `[A-Za-z0-9_-]`. It becomes part of
+every Redis key and the `{...}` hash tag, so characters such as braces or spaces
+are rejected.
+
 `Add` rejects a job without a description, one that already has a worker, a
 negative fencing token or retry count, and one that does not start at zero
 attempts.

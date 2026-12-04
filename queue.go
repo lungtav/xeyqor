@@ -89,10 +89,36 @@ var enqueueScript = redis.NewScript(
 	return "created:" .. job_id
 `)
 
+// maxQueueNameLen bounds the queue name, which is embedded in every key.
+const maxQueueNameLen = 64
+
+// validateQueueName rejects names that would break the xeyqor:{<name>}: hash
+// tag or produce awkward keys. The allowed set is deliberately small: letters,
+// digits, '_' and '-'.
+func validateQueueName(name string) error {
+	if name == "" {
+		return errors.New("xeyqor: queue name is required")
+	}
+	if len(name) > maxQueueNameLen {
+		return fmt.Errorf("xeyqor: queue name must be at most %d bytes: %q", maxQueueNameLen, name)
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case r == '_', r == '-':
+		default:
+			return fmt.Errorf("xeyqor: queue name %q contains an invalid character %q; use only letters, digits, '_' and '-'", name, r)
+		}
+	}
+	return nil
+}
+
 func NewQueue(ctx context.Context, cfg QueueConfig) (*Queue, error) {
 
-	if cfg.Name == "" {
-		return nil, errors.New("xeyqor: queue name is required")
+	if err := validateQueueName(cfg.Name); err != nil {
+		return nil, err
 	}
 
 	if cfg.Redis == nil {
