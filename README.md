@@ -203,6 +203,21 @@ to one job, such as a failed lease scan, arrive as `*xeyqor.ReaperError`. `Run`
 only returns worker-level failures (configuration, claim, shutdown), so the two
 never mix.
 
+## Inspection
+
+The queue exposes read-only helpers for operating a live queue:
+
+```go
+stats, err := queue.Stats(ctx)          // pending, running, retry, completed, dead
+count, err := queue.DeadCount(ctx)      // how many jobs are dead-lettered
+jobs, err := queue.DeadJobs(ctx, 50, 0) // newest first; limit and offset
+job, err := queue.GetJob(ctx, jobID)    // ErrNotFound if it is gone
+```
+
+`DeadJobs` returns full job hashes, newest first. Dead jobs are inspection-only:
+there is no retry-dead API, so an operator looks and then enqueues a fresh job
+deliberately.
+
 ## Metrics
 
 `OnMetric`, when set, receives counters and gauges describing queue activity. It

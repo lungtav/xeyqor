@@ -11,6 +11,9 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// ErrNotFound reports that a job does not exist.
+var ErrNotFound = errors.New("xeyqor: job not found")
+
 type Job struct {
 	ID             string `redis:"id"`
 	WorkerID       string `redis:"worker_id"`
@@ -159,7 +162,7 @@ func (q *Queue) Add(ctx context.Context, job Job) (jobId string, err error) {
 		return "", fmt.Errorf("xeyqor: new job must start at 0 attempts %d", job.Attempts)
 	}
 
-	prefix := "xeyqor:{" + q.Name + "}:"
+	prefix := q.keyPrefix()
 
 	idempotencyKey := ""
 	if job.IdempotencyKey != "" {
@@ -206,4 +209,102 @@ func (q *Queue) Add(ctx context.Context, job Job) (jobId string, err error) {
 	default:
 		return "", fmt.Errorf("xeyqor: unexpected Lua script result: %q", status)
 	}
+}
+
+func (q *Queue) keyPrefix() string {
+	return "xeyqor:{" + q.Name + "}:"
+}
+
+// GetJob returns a job by ID. It returns ErrNotFound if the job does not exist.
+func (q *Queue) GetJob(ctx context.Context, id string) (Job, error) {
+	if id == "" {
+		return Job{}, errors.New("xeyqor: job ID is required")
+	}
+
+	var job Job
+	if err := q.Config.Redis.HGetAll(ctx, q.keyPrefix()+"job:"+id).Scan(&job); err != nil {
+		return Job{}, err
+	}
+	if job.ID == "" {
+		return Job{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	return job, nil
+}
+
+// DeadCount returns how many jobs are dead-lettered.
+func (q *Queue) DeadCount(ctx context.Context) (int64, error) {
+	return q.Config.Redis.LLen(ctx, q.keyPrefix()+"dead").Result()
+}
+
+// DeadJobs returns dead-lettered jobs, newest first. limit caps the number
+// returned; offset skips that many from the newest.
+func (q *Queue) DeadJobs(ctx context.Context, limit, offset int64) ([]Job, error) {
+	if offset < 0 {
+		return nil, fmt.Errorf("xeyqor: offset must not be negative: %d", offset)
+	}
+	if limit <= 0 {
+		return nil, nil
+	}
+
+	prefix := q.keyPrefix()
+	total, err := q.Config.Redis.LLen(ctx, prefix+"dead").Result()
+	if err != nil {
+		return nil, err
+	}
+	if offset >= total {
+		return nil, nil
+	}
+
+	// The dead list is RPUSHed, so the newest entry is at the right. Convert
+	// the newest-first window to list indices, then reverse the slice.
+	end := total - offset
+	start := max(end-limit, 0)
+	ids, err := q.Config.Redis.LRange(ctx, prefix+"dead", start, end-1).Result()
+	if err != nil {
+		return nil, err
+	}
+
+	jobs := make([]Job, 0, len(ids))
+	for i := len(ids) - 1; i >= 0; i-- {
+		var job Job
+		if err := q.Config.Redis.HGetAll(ctx, prefix+"job:"+ids[i]).Scan(&job); err != nil {
+			return nil, err
+		}
+		if job.ID == "" {
+			continue // the hash was removed; skip the stale list entry
+		}
+		jobs = append(jobs, job)
+	}
+	return jobs, nil
+}
+
+// Stats holds current queue depths by state.
+type Stats struct {
+	Pending   int64
+	Running   int64
+	Retry     int64
+	Completed int64
+	Dead      int64
+}
+
+// Stats returns current queue depths by state.
+func (q *Queue) Stats(ctx context.Context) (Stats, error) {
+	prefix := q.keyPrefix()
+	pipe := q.Config.Redis.Pipeline()
+	pending := pipe.LLen(ctx, prefix+"pending")
+	running := pipe.LLen(ctx, prefix+"running")
+	retry := pipe.ZCard(ctx, prefix+"retry")
+	completed := pipe.LLen(ctx, prefix+"completed")
+	dead := pipe.LLen(ctx, prefix+"dead")
+	if _, err := pipe.Exec(ctx); err != nil {
+		return Stats{}, err
+	}
+
+	return Stats{
+		Pending:   pending.Val(),
+		Running:   running.Val(),
+		Retry:     retry.Val(),
+		Completed: completed.Val(),
+		Dead:      dead.Val(),
+	}, nil
 }
