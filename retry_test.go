@@ -98,6 +98,8 @@ func TestClaimSetsInitialLease(t *testing.T) {
 
 func TestClaimSkipsJobWithMissingHash(t *testing.T) {
 	w, rdb, _ := newRetryTestWorker(t, nil)
+	sink := &metricSink{}
+	w.OnMetric = sink.add
 	ctx := t.Context()
 
 	queue, err := NewQueue(ctx, QueueConfig{Name: "emails", Redis: rdb})
@@ -138,6 +140,63 @@ func TestClaimSkipsJobWithMissingHash(t *testing.T) {
 	}
 	if _, err := rdb.ZScore(ctx, testPrefix+"leases", orphanID).Result(); !errors.Is(err, redis.Nil) {
 		t.Fatalf("orphan lease still exists: %v", err)
+	}
+	if orphans := list(t, rdb, "orphaned"); len(orphans) != 1 || orphans[0] != orphanID {
+		t.Fatalf("orphaned = %v, want [%s]", orphans, orphanID)
+	}
+	if got := sink.sum(MetricJobsOrphaned, MetricCounter); got != 1 {
+		t.Fatalf("%s = %v, want 1", MetricJobsOrphaned, got)
+	}
+}
+
+// TestClaimQuarantinesAllOrphans covers the case where every pending entry is
+// an orphan. The claim returns no job, but the orphans are still recorded.
+func TestClaimQuarantinesAllOrphans(t *testing.T) {
+	w, rdb, _ := newRetryTestWorker(t, nil)
+	sink := &metricSink{}
+	w.OnMetric = sink.add
+	ctx := t.Context()
+
+	queue, err := NewQueue(ctx, QueueConfig{Name: "emails", Redis: rdb})
+	if err != nil {
+		t.Fatalf("new queue: %v", err)
+	}
+
+	first, err := queue.Add(ctx, Job{Description: "first"})
+	if err != nil {
+		t.Fatalf("add first: %v", err)
+	}
+	second, err := queue.Add(ctx, Job{Description: "second"})
+	if err != nil {
+		t.Fatalf("add second: %v", err)
+	}
+
+	for _, id := range []string{first, second} {
+		if err := rdb.Del(ctx, testPrefix+"job:"+id).Err(); err != nil {
+			t.Fatalf("delete job hash %s: %v", id, err)
+		}
+	}
+
+	job, ok, err := w.tryClaim(ctx, "worker-1")
+	if err != nil {
+		t.Fatalf("try claim: %v", err)
+	}
+	if ok {
+		t.Fatalf("claimed %s, want no job", job.ID)
+	}
+
+	orphans := list(t, rdb, "orphaned")
+	if len(orphans) != 2 {
+		t.Fatalf("orphaned = %v, want two entries", orphans)
+	}
+	if got := sink.sum(MetricJobsOrphaned, MetricCounter); got != 2 {
+		t.Fatalf("%s = %v, want 2", MetricJobsOrphaned, got)
+	}
+	if pending := list(t, rdb, "pending"); len(pending) != 0 {
+		t.Fatalf("pending = %v, want empty", pending)
+	}
+	if running := list(t, rdb, "running"); len(running) != 0 {
+		t.Fatalf("running = %v, want empty", running)
 	}
 }
 

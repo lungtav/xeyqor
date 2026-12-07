@@ -88,6 +88,7 @@ const (
 	MetricJobsDead         = "jobs_dead"
 	MetricJobsReaped       = "jobs_reaped"
 	MetricJobsReleased     = "jobs_released"
+	MetricJobsOrphaned     = "jobs_orphaned"
 	MetricJobsRemoved      = "jobs_removed"
 	MetricRetriesPromoted  = "retries_promoted"
 	MetricJobsTimedOut     = "jobs_timed_out"
@@ -244,18 +245,23 @@ var claimScript = redis.NewScript(
 	`local leases = KEYS[1]
 	local pending = KEYS[2]
 	local running = KEYS[3]
+	local orphaned = KEYS[4]
 	local worker_id = ARGV[1]
 	local job_prefix = ARGV[2]
 	local lease_duration = tonumber(ARGV[3])
 
 	-- Validate the job hash before moving the ID into running. A missing hash
-	-- means there is nothing to run, so drop the orphan instead of moving it
-	-- and creating a partial job hash, then try the next entry.
+	-- means there is nothing to run. Quarantine the orphan instead of deleting
+	-- it so an operator can see what was dropped, then try the next entry.
 	local job_id
 	local job_key
+	local orphans = 0
 	while true do
 		job_id = redis.call("LINDEX", pending, -1)
 		if not job_id then
+			if orphans > 0 then
+				return {"", 0, orphans}
+			end
 			return nil
 		end
 
@@ -265,6 +271,8 @@ var claimScript = redis.NewScript(
 		end
 
 		redis.call("LREM", pending, 1, job_id)
+		redis.call("LPUSH", orphaned, job_id)
+		orphans = orphans + 1
 	end
 
 	redis.call("LMOVE", pending, running, "RIGHT", "LEFT")
@@ -281,7 +289,7 @@ var claimScript = redis.NewScript(
 	redis.call("HINCRBY", job_key, "attempts", 1)
 	redis.call("HSET", job_key, "worker_id", worker_id, "status", "running")
 
-	return {job_id, fencing_token}
+	return {job_id, fencing_token, orphans}
 `)
 
 var heartbeatScript = redis.NewScript(
@@ -822,7 +830,7 @@ func (w *Worker) tryClaim(ctx context.Context, workerID string) (Job, bool, erro
 	}
 
 	prefix := "xeyqor:{" + w.Name + "}:"
-	keys := []string{prefix + "leases", prefix + "pending", prefix + "running"}
+	keys := []string{prefix + "leases", prefix + "pending", prefix + "running", prefix + "orphaned"}
 
 	result, err := claimScript.Run(ctx, w.Redis, keys, workerID, prefix, w.LeaseDuration.Milliseconds()).Result()
 
@@ -837,14 +845,22 @@ func (w *Worker) tryClaim(ctx context.Context, workerID string) (Job, bool, erro
 	}
 
 	values, ok := result.([]interface{})
-	if !ok || len(values) != 2 {
+	if !ok || len(values) != 3 {
 		return Job{}, false, fmt.Errorf("unexpected claim result: %T", result)
 	}
 
 	jobID, ok1 := values[0].(string)
 	fencingToken, ok2 := values[1].(int64)
-	if !ok1 || !ok2 {
+	orphans, ok3 := values[2].(int64)
+	if !ok1 || !ok2 || !ok3 {
 		return Job{}, false, errors.New("unexpected claim result types")
+	}
+
+	if orphans > 0 {
+		w.emit(MetricJobsOrphaned, MetricCounter, float64(orphans))
+	}
+	if jobID == "" {
+		return Job{}, false, nil
 	}
 
 	var job Job
