@@ -14,7 +14,8 @@ single Lua script, so job claiming and completion are atomic by construction.
 
 Enqueue and consumption work today. `Worker.Run` keeps up to `Concurrency`
 jobs in flight, renews their leases until the outcome is recorded, and records
-completion. A handler failure or panic is retried up to the job's
+completion. Jobs can be enqueued immediately with `Add` or made runnable later
+with `AddAfter`. A handler failure or panic is retried up to the job's
 `MaxRetries`, then dead-lettered. Each worker also recovers expired leases left
 behind by crashed workers.
 
@@ -43,6 +44,11 @@ jobID, err := queue.Add(ctx, xeyqor.Job{
 	IdempotencyKey: "order-123-confirmation", // optional
 	MaxRetries:     3,                        // optional
 })
+
+// Or make the first attempt runnable no sooner than five minutes from now.
+delayedID, err := queue.AddAfter(ctx, xeyqor.Job{
+	Description: "email:send",
+}, 5*time.Minute)
 ```
 
 The queue name must be 1–64 characters from `[A-Za-z0-9_-]`. It becomes part of
@@ -154,6 +160,21 @@ delay, and `1` picks from zero up to the full delay. Jitter only shortens a
 delay, so `MaxDelayMs` remains an upper bound. `0`, the default, keeps delays
 exact.
 
+Delay the first attempt with `AddAfter`. A positive delay stores the job in the
+`scheduled` sorted set with `status=scheduled`; no wake-up token is raised and
+no worker can claim it early.
+
+```go
+id, err := queue.AddAfter(ctx, xeyqor.Job{Description: "email:send"}, 5*time.Minute)
+```
+
+A worker's maintenance tick promotes due jobs into `pending` and resets their
+status. Promotion runs at least once a second, so a delayed job can start up to
+about a second late. Delays are rounded down to milliseconds, and `AddAfter`
+rejects a negative delay. A delayed job is never attempted before it is
+promoted, so it does not consume a retry. Idempotency keys still apply: adding
+the same key again returns the scheduled job's ID.
+
 A handler can mark a failure as permanent, for errors that will never succeed on
 retry:
 
@@ -169,9 +190,10 @@ retries; the attempt is still counted. Both forms satisfy
 delivered to `OnError`. A shutdown release still wins: if the context is
 cancelled, the job returns to `pending` and the attempt is refunded.
 
-`Job.Status` mirrors the job hash: `pending`, `running`, `completed`, or `dead`.
-A completed job also carries `CompletedAt`, and a dead-lettered one carries
-`DeadAt`, both in Unix milliseconds.
+`Job.Status` mirrors the job hash: `pending`, `scheduled`, `running`,
+`completed`, or `dead`. A delayed job also carries `ScheduledAt`, the Unix
+millisecond time at which it becomes runnable. A completed job carries
+`CompletedAt`, and a dead-lettered one carries `DeadAt`.
 
 Completed and dead jobs are kept forever by default. Set `CompletedRetention`
 or `DeadRetention` to prune them: on each maintenance tick, jobs older than the
@@ -242,8 +264,8 @@ Redis Cluster failover is asynchronous, so a failover can still lose a write
 that was acknowledged before it completed.
 
 The tests drive claim, crash, rejected completion, timeout, and shutdown paths
-and assert that every job remains in exactly one of `pending`, `retry`,
-`running`, `completed`, or `dead`.
+and assert that every job remains in exactly one of `pending`, `scheduled`,
+`retry`, `running`, `completed`, or `dead`.
 
 ## Metrics
 
@@ -275,15 +297,16 @@ absolute current value; store it as-is.
 | `jobs_released` | an in-flight job is returned on shutdown |
 | `jobs_orphaned` | a pending ID with no job hash was quarantined |
 | `jobs_removed` | retention deletes a finished job |
+| `scheduled_promoted` | a due delayed job moves to `pending` |
 | `retries_promoted` | due retries move back to `pending` |
 | `jobs_timed_out` | a handler returned after its deadline |
 | `jobs_timeout_stuck` | a handler ignored its deadline and was abandoned |
 
 Gauges are sampled on the maintenance tick, at most once a second:
-`pending_jobs`, `running_jobs`, `completed_jobs`, `dead_jobs`, `retry_jobs`,
-`notifications`, and `oldest_pending_seconds` (the age of the oldest pending
-job, measured from enqueue). The last one exposes starvation that queue depth
-alone hides.
+`pending_jobs`, `scheduled_jobs`, `running_jobs`, `completed_jobs`, `dead_jobs`,
+`retry_jobs`, `notifications`, and `oldest_pending_seconds` (the age of the
+oldest pending job, measured from enqueue). The last one exposes starvation
+that queue depth alone hides.
 
 ## Redis keys
 
@@ -295,6 +318,7 @@ touch several keys atomically.
 | --- | --- | --- |
 | `pending` | list | Job IDs waiting to be claimed, oldest on the right. |
 | `notifications` | list | Wake-up signal for idle workers. Holds at most one token. |
+| `scheduled` | sorted set | Delayed job IDs → time they become runnable, in milliseconds. |
 | `running` | list | Job IDs held by a worker. |
 | `orphaned` | list | Pending IDs whose job hash disappeared; quarantined for inspection. |
 | `leases` | sorted set | Job ID → lease expiry in milliseconds. |
