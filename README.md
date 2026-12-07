@@ -218,6 +218,33 @@ job, err := queue.GetJob(ctx, jobID)    // ErrNotFound if it is gone
 there is no retry-dead API, so an operator looks and then enqueues a fresh job
 deliberately.
 
+## Delivery guarantees
+
+xeyqor provides **at-least-once processing**, not exactly-once delivery. A job
+is attempted until it succeeds, is dead-lettered, or is removed by retention:
+
+- A claim moves the job to `running` and counts an attempt. If the worker
+  crashes or its lease expires, the reaper returns the job to `pending`, or
+  dead-letters it when no attempts remain.
+- A graceful shutdown returns the job to `pending` and refunds the attempt.
+- A job that fails `MaxRetries + 1` times moves to `dead`; its idempotency key
+  is deleted so a fresh job can reuse the key.
+- A handler can succeed while the completion write fails. The job is then
+  re-run after the lease expires, so handlers must be idempotent.
+- A pending ID whose job hash is missing is moved to `orphaned` instead of
+  being discarded, so the loss is visible.
+- Retention is opt-in. When configured, it deliberately removes completed and
+  dead jobs after the window, so those jobs are no longer available.
+
+This assumes Redis does not lose acknowledged writes. In production use durable
+persistence (for example `appendonly yes`) and a `noeviction` maxmemory policy.
+Redis Cluster failover is asynchronous, so a failover can still lose a write
+that was acknowledged before it completed.
+
+The tests drive claim, crash, rejected completion, timeout, and shutdown paths
+and assert that every job remains in exactly one of `pending`, `retry`,
+`running`, `completed`, or `dead`.
+
 ## Metrics
 
 `OnMetric`, when set, receives counters and gauges describing queue activity. It
@@ -246,6 +273,7 @@ absolute current value; store it as-is.
 | `jobs_dead` | a job is dead-lettered |
 | `jobs_reaped` | a crashed job is recovered |
 | `jobs_released` | an in-flight job is returned on shutdown |
+| `jobs_orphaned` | a pending ID with no job hash was quarantined |
 | `jobs_removed` | retention deletes a finished job |
 | `retries_promoted` | due retries move back to `pending` |
 | `jobs_timed_out` | a handler returned after its deadline |
@@ -268,6 +296,7 @@ touch several keys atomically.
 | `pending` | list | Job IDs waiting to be claimed, oldest on the right. |
 | `notifications` | list | Wake-up signal for idle workers. Holds at most one token. |
 | `running` | list | Job IDs held by a worker. |
+| `orphaned` | list | Pending IDs whose job hash disappeared; quarantined for inspection. |
 | `leases` | sorted set | Job ID → lease expiry in milliseconds. |
 | `retry` | sorted set | Job ID → time the next attempt is due, in milliseconds. |
 | `completed` | list | Job IDs that finished successfully. |
@@ -292,7 +321,9 @@ CGO_ENABLED=1 go test -race ./...
 
 ## Roadmap
 
-- Tests for claim, heartbeat, completion, lease expiry and concurrent workers.
+- Run the suite against a real Redis in CI (build-tagged integration test).
+- Add a runnable example application.
+- Publish benchmarks for claim and completion throughput.
 
 ## License
 
