@@ -21,8 +21,9 @@ type Job struct {
 	FencingToken   int64  `redis:"fencing_token"`
 	MaxRetries     int64  `redis:"max_retries"` //maximum additional executions allowed after the initial execution.
 	Attempts       int64  `redis:"attempts"`
-	Status         string `redis:"status"`       // pending, running, completed, or dead.
+	Status         string `redis:"status"`       // pending, scheduled, running, completed, or dead.
 	EnqueuedAt     int64  `redis:"enqueued_at"`  // Unix milliseconds.
+	ScheduledAt    int64  `redis:"scheduled_at"` // Unix milliseconds; when a delayed job becomes runnable.
 	CompletedAt    int64  `redis:"completed_at"` // Unix milliseconds.
 	DeadAt         int64  `redis:"dead_at"`      // Unix milliseconds.
 	IdempotencyKey string `redis:"idempotency_key"`
@@ -45,6 +46,7 @@ var enqueueScript = redis.NewScript(
 	local job = KEYS[2]
 	local notifications = KEYS[3]
 	local idempotency_key = KEYS[4]
+	local scheduled = KEYS[5]
 	local job_id = ARGV[1]
 	local job_desc = ARGV[2]
 	local job_fencing_token = ARGV[3]
@@ -53,6 +55,7 @@ var enqueueScript = redis.NewScript(
 	local job_attempts = ARGV[6]
 	local idempotency_ttl = ARGV[7]
 	local job_idempotency_key = ARGV[8]
+	local delay_ms = tonumber(ARGV[9])
 
 	-- Serialize idempotency lookup, job creation and key reservation in one
 	-- Redis operation so concurrent enqueue attempts cannot both succeed.
@@ -71,18 +74,30 @@ var enqueueScript = redis.NewScript(
 	local t = redis.call("TIME")
 	local enqueued_at = (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
 
-	redis.call("HSET", job, "id", job_id, "description", job_desc, "fencing_token", job_fencing_token, "worker_id", job_worker_id, "attempts", job_attempts, "max_retries", job_retries, "status", "pending", "enqueued_at", enqueued_at, "idempotency_key", job_idempotency_key)
+	local status = "pending"
+	local scheduled_at = 0
+	if delay_ms > 0 then
+		status = "scheduled"
+		scheduled_at = enqueued_at + delay_ms
+	end
 
-	redis.call("LPUSH", pending, job_id)
+	redis.call("HSET", job, "id", job_id, "description", job_desc, "fencing_token", job_fencing_token, "worker_id", job_worker_id, "attempts", job_attempts, "max_retries", job_retries, "status", status, "enqueued_at", enqueued_at, "scheduled_at", scheduled_at, "idempotency_key", job_idempotency_key)
 
-	-- A wake-up token only matters when none is waiting: a woken worker drains
-	-- pending directly. Push only when the list is empty, and collapse any
-	-- backlog left by an older version.
-	local wakes = redis.call("LLEN", notifications)
-	if wakes == 0 then
-		redis.call("LPUSH", notifications, job_id)
-	elseif wakes > 1 then
-		redis.call("LTRIM", notifications, 0, 0)
+	if delay_ms > 0 then
+		-- The worker's maintenance tick promotes the job once its time comes.
+		redis.call("ZADD", scheduled, scheduled_at, job_id)
+	else
+		redis.call("LPUSH", pending, job_id)
+
+		-- A wake-up token only matters when none is waiting: a woken worker
+		-- drains pending directly. Push only when the list is empty, and
+		-- collapse any backlog left by an older version.
+		local wakes = redis.call("LLEN", notifications)
+		if wakes == 0 then
+			redis.call("LPUSH", notifications, job_id)
+		elseif wakes > 1 then
+			redis.call("LTRIM", notifications, 0, 0)
+		end
 	end
 
 	if idempotency_key ~= '' then
@@ -138,7 +153,23 @@ func NewQueue(ctx context.Context, cfg QueueConfig) (*Queue, error) {
 	}, nil
 }
 
-func (q *Queue) Add(ctx context.Context, job Job) (jobId string, err error) {
+// Add enqueues a job for immediate delivery.
+func (q *Queue) Add(ctx context.Context, job Job) (string, error) {
+	return q.add(ctx, job, 0)
+}
+
+// AddAfter enqueues a job that becomes runnable no sooner than delay from now.
+// A zero delay is the same as Add. Delays are rounded down to milliseconds, and
+// a worker's maintenance tick performs the promotion, so a delayed job may
+// start up to about a second late.
+func (q *Queue) AddAfter(ctx context.Context, job Job, delay time.Duration) (string, error) {
+	if delay < 0 {
+		return "", fmt.Errorf("xeyqor: delay must not be negative: %s", delay)
+	}
+	return q.add(ctx, job, delay)
+}
+
+func (q *Queue) add(ctx context.Context, job Job, delay time.Duration) (jobId string, err error) {
 
 	jobID := uuid.NewString()
 
@@ -174,6 +205,7 @@ func (q *Queue) Add(ctx context.Context, job Job) (jobId string, err error) {
 		prefix + "job:" + jobID,
 		prefix + "notifications",
 		idempotencyKey,
+		prefix + "scheduled",
 	}
 
 	result, err := enqueueScript.Run(
@@ -188,6 +220,7 @@ func (q *Queue) Add(ctx context.Context, job Job) (jobId string, err error) {
 		job.Attempts,
 		int64(IDEMPOTENCY_KEY_TTL.Seconds()),
 		job.IdempotencyKey,
+		delay.Milliseconds(),
 	).Result()
 
 	if err != nil {
@@ -281,6 +314,7 @@ func (q *Queue) DeadJobs(ctx context.Context, limit, offset int64) ([]Job, error
 // Stats holds current queue depths by state.
 type Stats struct {
 	Pending   int64
+	Scheduled int64
 	Running   int64
 	Retry     int64
 	Completed int64
@@ -292,6 +326,7 @@ func (q *Queue) Stats(ctx context.Context) (Stats, error) {
 	prefix := q.keyPrefix()
 	pipe := q.Config.Redis.Pipeline()
 	pending := pipe.LLen(ctx, prefix+"pending")
+	scheduled := pipe.ZCard(ctx, prefix+"scheduled")
 	running := pipe.LLen(ctx, prefix+"running")
 	retry := pipe.ZCard(ctx, prefix+"retry")
 	completed := pipe.LLen(ctx, prefix+"completed")
@@ -302,6 +337,7 @@ func (q *Queue) Stats(ctx context.Context) (Stats, error) {
 
 	return Stats{
 		Pending:   pending.Val(),
+		Scheduled: scheduled.Val(),
 		Running:   running.Val(),
 		Retry:     retry.Val(),
 		Completed: completed.Val(),

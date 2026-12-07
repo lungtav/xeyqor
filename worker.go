@@ -82,19 +82,21 @@ type Metric struct {
 
 // Metric names reported to OnMetric.
 const (
-	MetricJobsClaimed      = "jobs_claimed"
-	MetricJobsCompleted    = "jobs_completed"
-	MetricJobsRetried      = "jobs_retried"
-	MetricJobsDead         = "jobs_dead"
-	MetricJobsReaped       = "jobs_reaped"
-	MetricJobsReleased     = "jobs_released"
-	MetricJobsOrphaned     = "jobs_orphaned"
-	MetricJobsRemoved      = "jobs_removed"
-	MetricRetriesPromoted  = "retries_promoted"
-	MetricJobsTimedOut     = "jobs_timed_out"
-	MetricJobsTimeoutStuck = "jobs_timeout_stuck"
+	MetricJobsClaimed       = "jobs_claimed"
+	MetricJobsCompleted     = "jobs_completed"
+	MetricJobsRetried       = "jobs_retried"
+	MetricJobsDead          = "jobs_dead"
+	MetricJobsReaped        = "jobs_reaped"
+	MetricJobsReleased      = "jobs_released"
+	MetricJobsOrphaned      = "jobs_orphaned"
+	MetricJobsRemoved       = "jobs_removed"
+	MetricRetriesPromoted   = "retries_promoted"
+	MetricScheduledPromoted = "scheduled_promoted"
+	MetricJobsTimedOut      = "jobs_timed_out"
+	MetricJobsTimeoutStuck  = "jobs_timeout_stuck"
 
 	MetricPendingJobs          = "pending_jobs"
+	MetricScheduledJobs        = "scheduled_jobs"
 	MetricRunningJobs          = "running_jobs"
 	MetricCompletedJobs        = "completed_jobs"
 	MetricDeadJobs             = "dead_jobs"
@@ -208,7 +210,8 @@ const (
 	// defaultReapBatchSize caps how many expired leases one worker recovers per
 	// tick, so a mass expiry cannot produce an unbounded burst.
 	defaultReapBatchSize = 1000
-	// promoteBatchSize caps how many due retries move to pending per tick.
+	// promoteBatchSize caps how many due jobs move from each waiting set to
+	// pending per tick.
 	promoteBatchSize = 1000
 	// retentionBatchSize caps how many completed or dead jobs one worker
 	// removes per sweep.
@@ -568,17 +571,39 @@ var reapScript = redis.NewScript(
 	return 1`)
 
 var promoteScript = redis.NewScript(
-	`local retry = KEYS[1]
-	local pending = KEYS[2]
-	local notifications = KEYS[3]
-	local limit = tonumber(ARGV[1])
+	`local scheduled = KEYS[1]
+	local retry = KEYS[2]
+	local pending = KEYS[3]
+	local notifications = KEYS[4]
+	local job_prefix = ARGV[1]
+	local limit = tonumber(ARGV[2])
 
 	local t = redis.call("TIME")
 	local milliseconds = (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
 
-	local moved = 0
+	local scheduled_moved = 0
+	local retry_moved = 0
 	local last_moved
-	while moved < limit do
+
+	-- Each waiting set gets its own batch so a sustained stream of due delayed
+	-- jobs cannot starve retries. A missing job hash still moves to pending;
+	-- claim quarantines it there, keeping orphan handling in one place.
+	while scheduled_moved < limit do
+		local entry = redis.call("ZRANGE", scheduled, 0, 0, "WITHSCORES")
+		if #entry == 0 then
+			break
+		end
+		if tonumber(entry[2]) > milliseconds then
+			break
+		end
+		redis.call("ZREM", scheduled, entry[1])
+		redis.call("LPUSH", pending, entry[1])
+		redis.call("HSET", job_prefix .. "job:" .. entry[1], "status", "pending")
+		last_moved = entry[1]
+		scheduled_moved = scheduled_moved + 1
+	end
+
+	while retry_moved < limit do
 		local entry = redis.call("ZRANGE", retry, 0, 0, "WITHSCORES")
 		if #entry == 0 then
 			break
@@ -588,16 +613,17 @@ var promoteScript = redis.NewScript(
 		end
 		redis.call("ZREM", retry, entry[1])
 		redis.call("LPUSH", pending, entry[1])
+		redis.call("HSET", job_prefix .. "job:" .. entry[1], "status", "pending")
 		last_moved = entry[1]
-		moved = moved + 1
+		retry_moved = retry_moved + 1
 	end
 
 	-- One wake-up token covers every promoted job.
-	if moved > 0 and redis.call("LLEN", notifications) == 0 then
+	if scheduled_moved + retry_moved > 0 and redis.call("LLEN", notifications) == 0 then
 		redis.call("LPUSH", notifications, last_moved)
 	end
 
-	return moved`)
+	return {scheduled_moved, retry_moved}`)
 
 var cleanupScript = redis.NewScript(
 	`local list = KEYS[1]
@@ -1083,19 +1109,33 @@ func (w *Worker) maintenanceLoop(ctx context.Context, reapInterval, promoteInter
 	}
 }
 
-// promoteOnce moves at most promoteBatchSize due retries into pending.
+// promoteOnce moves at most promoteBatchSize due scheduled jobs and retries
+// into pending.
 func (w *Worker) promoteOnce(ctx context.Context) (int64, error) {
 	prefix := "xeyqor:{" + w.Name + "}:"
-	keys := []string{prefix + "retry", prefix + "pending", prefix + "notifications"}
+	keys := []string{
+		prefix + "scheduled",
+		prefix + "retry",
+		prefix + "pending",
+		prefix + "notifications",
+	}
 
-	moved, err := promoteScript.Run(ctx, w.Redis, keys, promoteBatchSize).Int64()
+	counts, err := promoteScript.Run(ctx, w.Redis, keys, prefix, promoteBatchSize).Int64Slice()
 	if err != nil {
-		return 0, &ReaperError{Err: fmt.Errorf("promote retries: %w", err)}
+		return 0, &ReaperError{Err: fmt.Errorf("promote jobs: %w", err)}
 	}
-	if moved > 0 {
-		w.emit(MetricRetriesPromoted, MetricCounter, float64(moved))
+	if len(counts) != 2 {
+		return 0, &ReaperError{Err: fmt.Errorf("promote jobs: unexpected result length %d", len(counts))}
 	}
-	return moved, nil
+
+	scheduled, retried := counts[0], counts[1]
+	if scheduled > 0 {
+		w.emit(MetricScheduledPromoted, MetricCounter, float64(scheduled))
+	}
+	if retried > 0 {
+		w.emit(MetricRetriesPromoted, MetricCounter, float64(retried))
+	}
+	return scheduled + retried, nil
 }
 
 // cleanupOnce removes at most retentionBatchSize finished jobs that are past
@@ -1399,6 +1439,7 @@ func (w *Worker) observeGauges(ctx context.Context) {
 		zset bool
 	}{
 		{key: "pending", name: MetricPendingJobs},
+		{key: "scheduled", name: MetricScheduledJobs, zset: true},
 		{key: "running", name: MetricRunningJobs},
 		{key: "completed", name: MetricCompletedJobs},
 		{key: "dead", name: MetricDeadJobs},
