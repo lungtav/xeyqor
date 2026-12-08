@@ -102,6 +102,7 @@ const (
 	MetricDeadJobs             = "dead_jobs"
 	MetricRetryJobs            = "retry_jobs"
 	MetricNotifications        = "notifications"
+	MetricMaintenanceLeader    = "maintenance_leader"
 	MetricOldestPendingSeconds = "oldest_pending_seconds"
 )
 
@@ -625,6 +626,32 @@ var promoteScript = redis.NewScript(
 
 	return {scheduled_moved, retry_moved}`)
 
+// maintenanceLockScript acquires the leader lock when it is free and renews it
+// when this worker already holds it.
+var maintenanceLockScript = redis.NewScript(
+	`local lock = KEYS[1]
+	local token = ARGV[1]
+	local ttl = tonumber(ARGV[2])
+
+	local current = redis.call("GET", lock)
+	if not current then
+		redis.call("SET", lock, token, "PX", ttl)
+		return 1
+	end
+	if current == token then
+		redis.call("PEXPIRE", lock, ttl)
+		return 1
+	end
+	return 0`)
+
+// maintenanceUnlockScript releases the lock only when this worker still holds
+// it, so a stale worker cannot delete a newer leader's lock.
+var maintenanceUnlockScript = redis.NewScript(
+	`if redis.call("GET", KEYS[1]) == ARGV[1] then
+		return redis.call("DEL", KEYS[1])
+	end
+	return 0`)
+
 var cleanupScript = redis.NewScript(
 	`local list = KEYS[1]
 	local job_prefix = ARGV[1]
@@ -688,11 +715,16 @@ type Worker struct {
 	// maintenance tick is delayed by, in [0, 1]. 0, the default, starts
 	// immediately. A non-zero value de-synchronizes workers that start together.
 	MaintenanceJitter float64
-	Handler           Handler
-	OnError           func(error)  // optional; receives job and reaper failures; must not block
-	OnMetric          func(Metric) // optional; receives counters and gauges; must not block
-	Redis             redis.UniversalClient
-	Retry             RetryPolicy // optional backoff for failed jobs
+	// MaintenanceElection makes one worker per queue the maintenance leader.
+	// When false, the default, every worker runs recovery, promotion, and
+	// retention. Election is opt-in: a single worker gains nothing from it, and
+	// a stale lock can delay maintenance after a restart.
+	MaintenanceElection bool
+	Handler             Handler
+	OnError             func(error)  // optional; receives job and reaper failures; must not block
+	OnMetric            func(Metric) // optional; receives counters and gauges; must not block
+	Redis               redis.UniversalClient
+	Retry               RetryPolicy // optional backoff for failed jobs
 	// ReapInterval is how often expired leases are recovered; 0 = 10s.
 	ReapInterval  time.Duration
 	ReapBatchSize int // max expired jobs recovered per tick; 0 = 1000
@@ -723,11 +755,16 @@ type WorkerConfig struct {
 	// maintenance tick is delayed by, in [0, 1]. 0, the default, starts
 	// immediately. A non-zero value de-synchronizes workers that start together.
 	MaintenanceJitter float64
-	Redis             redis.UniversalClient
-	Handler           Handler
-	OnError           func(error)  // optional; receives job and reaper failures; must not block
-	OnMetric          func(Metric) // optional; receives counters and gauges; must not block
-	Retry             RetryPolicy  // optional backoff for failed jobs
+	// MaintenanceElection makes one worker per queue the maintenance leader.
+	// When false, the default, every worker runs recovery, promotion, and
+	// retention. Election is opt-in: a single worker gains nothing from it, and
+	// a stale lock can delay maintenance after a restart.
+	MaintenanceElection bool
+	Redis               redis.UniversalClient
+	Handler             Handler
+	OnError             func(error)  // optional; receives job and reaper failures; must not block
+	OnMetric            func(Metric) // optional; receives counters and gauges; must not block
+	Retry               RetryPolicy  // optional backoff for failed jobs
 	// ReapInterval is how often expired leases are recovered; 0 = 10s.
 	ReapInterval  time.Duration
 	ReapBatchSize int // max expired jobs recovered per tick; 0 = 1000
@@ -806,22 +843,23 @@ func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 	}
 
 	worker := &Worker{
-		Name:               cfg.Name,
-		Concurrency:        cfg.Concurrency,
-		LeaseDuration:      cfg.LeaseDuration,
-		LeaseRenewal:       cfg.LeaseRenewal,
-		JobTimeout:         cfg.JobTimeout,
-		DrainTimeout:       cfg.DrainTimeout,
-		MaintenanceJitter:  cfg.MaintenanceJitter,
-		Redis:              cfg.Redis,
-		Handler:            cfg.Handler,
-		OnError:            cfg.OnError,
-		OnMetric:           cfg.OnMetric,
-		Retry:              cfg.Retry,
-		ReapInterval:       cfg.ReapInterval,
-		ReapBatchSize:      cfg.ReapBatchSize,
-		CompletedRetention: cfg.CompletedRetention,
-		DeadRetention:      cfg.DeadRetention,
+		Name:                cfg.Name,
+		Concurrency:         cfg.Concurrency,
+		LeaseDuration:       cfg.LeaseDuration,
+		LeaseRenewal:        cfg.LeaseRenewal,
+		JobTimeout:          cfg.JobTimeout,
+		DrainTimeout:        cfg.DrainTimeout,
+		MaintenanceJitter:   cfg.MaintenanceJitter,
+		MaintenanceElection: cfg.MaintenanceElection,
+		Redis:               cfg.Redis,
+		Handler:             cfg.Handler,
+		OnError:             cfg.OnError,
+		OnMetric:            cfg.OnMetric,
+		Retry:               cfg.Retry,
+		ReapInterval:        cfg.ReapInterval,
+		ReapBatchSize:       cfg.ReapBatchSize,
+		CompletedRetention:  cfg.CompletedRetention,
+		DeadRetention:       cfg.DeadRetention,
 	}
 
 	return worker, nil
@@ -1067,7 +1105,59 @@ func (w *Worker) release(ctx context.Context, job Job) error {
 	}
 }
 
+// renewMaintenanceLock acquires the leader lock when it is free and renews it
+// when this worker already holds it. It reports whether this worker is leader.
+func (w *Worker) renewMaintenanceLock(ctx context.Context, token string, ttl time.Duration) (bool, error) {
+	prefix := "xeyqor:{" + w.Name + "}:"
+	result, err := maintenanceLockScript.Run(
+		ctx,
+		w.Redis,
+		[]string{prefix + "maintenance_lock"},
+		token,
+		ttl.Milliseconds(),
+	).Int64()
+	if err != nil {
+		return false, fmt.Errorf("renew maintenance lock: %w", err)
+	}
+	return result == 1, nil
+}
+
+// releaseMaintenanceLock gives up leadership early so another worker can take
+// over without waiting for the lock to expire.
+func (w *Worker) releaseMaintenanceLock(ctx context.Context, token string) error {
+	prefix := "xeyqor:{" + w.Name + "}:"
+	if err := maintenanceUnlockScript.Run(
+		ctx,
+		w.Redis,
+		[]string{prefix + "maintenance_lock"},
+		token,
+	).Err(); err != nil {
+		return fmt.Errorf("release maintenance lock: %w", err)
+	}
+	return nil
+}
+
 func (w *Worker) maintenanceLoop(ctx context.Context, reapInterval, promoteInterval time.Duration) {
+	var (
+		lockToken string
+		lockTTL   time.Duration
+		leader    bool
+	)
+	if w.MaintenanceElection {
+		lockToken = uuid.NewString()
+		// Survive a few missed renewals so a brief pause does not hand over the
+		// lock, but recover quickly if the leader stops renewing.
+		lockTTL = 3 * reapInterval
+		if lockTTL < time.Second {
+			lockTTL = time.Second
+		}
+		defer func() {
+			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			defer cancel()
+			_ = w.releaseMaintenanceLock(releaseCtx, lockToken)
+		}()
+	}
+
 	// Offset the first tick so workers that start together do not scan in
 	// lockstep for their whole lifetime.
 	if w.MaintenanceJitter > 0 {
@@ -1094,15 +1184,34 @@ func (w *Worker) maintenanceLoop(ctx context.Context, reapInterval, promoteInter
 		case <-ctx.Done():
 			return
 		case <-reapTicker.C:
-			if err := w.reapOnce(ctx); err != nil && ctx.Err() == nil {
-				w.report(err)
+			if !w.MaintenanceElection || leader {
+				if err := w.reapOnce(ctx); err != nil && ctx.Err() == nil {
+					w.report(err)
+				}
 			}
 		case <-promoteTicker.C:
-			if _, err := w.promoteOnce(ctx); err != nil && ctx.Err() == nil {
-				w.report(err)
+			if w.MaintenanceElection {
+				var err error
+				leader, err = w.renewMaintenanceLock(ctx, lockToken, lockTTL)
+				if err != nil && ctx.Err() == nil {
+					w.report(&ReaperError{Err: err})
+				}
+				leaderValue := 0.0
+				if leader {
+					leaderValue = 1
+				}
+				w.emit(MetricMaintenanceLeader, MetricGauge, leaderValue)
 			}
-			if err := w.cleanupOnce(ctx); err != nil && ctx.Err() == nil {
-				w.report(err)
+
+			// Gauges are read-only and stay on every worker so each process
+			// reports the queue it serves. Only mutations are leader-only.
+			if !w.MaintenanceElection || leader {
+				if _, err := w.promoteOnce(ctx); err != nil && ctx.Err() == nil {
+					w.report(err)
+				}
+				if err := w.cleanupOnce(ctx); err != nil && ctx.Err() == nil {
+					w.report(err)
+				}
 			}
 			w.observeGauges(ctx)
 		}
