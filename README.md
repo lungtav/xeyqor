@@ -213,10 +213,20 @@ tick (default 1000). A recovered job is requeued, or dead-lettered if it had no
 attempts left. A crash consumes the attempt because it was counted at claim;
 only a graceful release refunds it.
 
-Because every worker runs maintenance, workers that start together would scan in
-lockstep. `MaintenanceJitter` delays each worker's first maintenance tick by a
-random fraction of `ReapInterval` (in `[0, 1]`), spreading the scans out. `0`,
-the default, starts immediately.
+By default every worker runs maintenance, so workers that start together would
+scan in lockstep. `MaintenanceJitter` delays each worker's first maintenance
+tick by a random fraction of `ReapInterval` (in `[0, 1]`), spreading the scans
+out. `0`, the default, starts immediately.
+
+Set `MaintenanceElection` to make one worker per queue the maintenance leader.
+Only the leader runs lease recovery, retry/scheduled promotion, and retention.
+Workers contend for a `maintenance_lock`; the holder renews it on every
+maintenance tick and releases it on shutdown. If the leader stops renewing, the
+lock expires after three reap intervals (at least one second) and another worker
+takes over, so maintenance pauses for at most that long. Election is opt-in:
+leave it off for a single worker, where it adds a lock round trip and can delay
+maintenance after a restart with no benefit. Gauges are still sampled by every
+worker, so each process reports the queue it serves.
 
 `OnError` receives job failures: handler errors, panics, and failed completion,
 retry or release transitions. Each one is a `*xeyqor.JobError`, which carries
@@ -304,9 +314,10 @@ absolute current value; store it as-is.
 
 Gauges are sampled on the maintenance tick, at most once a second:
 `pending_jobs`, `scheduled_jobs`, `running_jobs`, `completed_jobs`, `dead_jobs`,
-`retry_jobs`, `notifications`, and `oldest_pending_seconds` (the age of the
-oldest pending job, measured from enqueue). The last one exposes starvation
-that queue depth alone hides.
+`retry_jobs`, `notifications`, `maintenance_leader` (1 when this worker holds
+the maintenance lock, 0 otherwise; emitted only when election is enabled), and
+`oldest_pending_seconds` (the age of the oldest pending job, measured from
+enqueue). The age gauge exposes starvation that queue depth alone hides.
 
 ## Redis keys
 
@@ -318,6 +329,7 @@ touch several keys atomically.
 | --- | --- | --- |
 | `pending` | list | Job IDs waiting to be claimed, oldest on the right. |
 | `notifications` | list | Wake-up signal for idle workers. Holds at most one token. |
+| `maintenance_lock` | string | Leader token for opt-in maintenance election. |
 | `scheduled` | sorted set | Delayed job IDs → time they become runnable, in milliseconds. |
 | `running` | list | Job IDs held by a worker. |
 | `orphaned` | list | Pending IDs whose job hash disappeared; quarantined for inspection. |
