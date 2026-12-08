@@ -15,9 +15,12 @@ import (
 var ErrNotFound = errors.New("xeyqor: job not found")
 
 type Job struct {
-	ID             string `redis:"id"`
-	WorkerID       string `redis:"worker_id"`
-	Description    string `redis:"description"`
+	ID          string `redis:"id"`
+	WorkerID    string `redis:"worker_id"`
+	Description string `redis:"description"`
+	// Payload is opaque application data carried with the job. Its encoding is
+	// up to the producer and handler; JSON is a common choice.
+	Payload        []byte `redis:"payload"`
 	FencingToken   int64  `redis:"fencing_token"`
 	MaxRetries     int64  `redis:"max_retries"` //maximum additional executions allowed after the initial execution.
 	Attempts       int64  `redis:"attempts"`
@@ -56,6 +59,7 @@ var enqueueScript = redis.NewScript(
 	local idempotency_ttl = ARGV[7]
 	local job_idempotency_key = ARGV[8]
 	local delay_ms = tonumber(ARGV[9])
+	local job_payload = ARGV[10]
 
 	-- Serialize idempotency lookup, job creation and key reservation in one
 	-- Redis operation so concurrent enqueue attempts cannot both succeed.
@@ -81,7 +85,7 @@ var enqueueScript = redis.NewScript(
 		scheduled_at = enqueued_at + delay_ms
 	end
 
-	redis.call("HSET", job, "id", job_id, "description", job_desc, "fencing_token", job_fencing_token, "worker_id", job_worker_id, "attempts", job_attempts, "max_retries", job_retries, "status", status, "enqueued_at", enqueued_at, "scheduled_at", scheduled_at, "idempotency_key", job_idempotency_key)
+	redis.call("HSET", job, "id", job_id, "description", job_desc, "payload", job_payload, "fencing_token", job_fencing_token, "worker_id", job_worker_id, "attempts", job_attempts, "max_retries", job_retries, "status", status, "enqueued_at", enqueued_at, "scheduled_at", scheduled_at, "idempotency_key", job_idempotency_key)
 
 	if delay_ms > 0 then
 		-- The worker's maintenance tick promotes the job once its time comes.
@@ -221,6 +225,7 @@ func (q *Queue) add(ctx context.Context, job Job, delay time.Duration) (jobId st
 		int64(IDEMPOTENCY_KEY_TTL.Seconds()),
 		job.IdempotencyKey,
 		delay.Milliseconds(),
+		job.Payload,
 	).Result()
 
 	if err != nil {
