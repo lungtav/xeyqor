@@ -122,9 +122,9 @@ type RetryPolicy struct {
 	BaseDelayMs int64 // delay unit in milliseconds
 	MaxDelayMs  int64 // upper bound in milliseconds; 0 = no cap
 	// Jitter is the fraction of the delay that is randomized, in [0, 1]. 0,
-	// the default, keeps delays exact. 0.5 spreads a delay over its lower half;
-	// 1 spreads it from zero to the full delay. Jitter only shortens a delay,
-	// so MaxDelayMs remains an upper bound.
+	// the default, keeps delays exact. 0.5 picks between 50% and 100% of the
+	// delay; 1 spreads it from zero to the full delay. Jitter only shortens a
+	// delay, so MaxDelayMs remains an upper bound.
 	Jitter float64
 }
 
