@@ -41,8 +41,9 @@ if err != nil {
 
 jobID, err := queue.Add(ctx, xeyqor.Job{
 	Description:    "email:send",
-	IdempotencyKey: "order-123-confirmation", // optional
-	MaxRetries:     3,                        // optional
+	Payload:        []byte(`{"to":"a@b.com","subject":"Hi"}`), // optional
+	IdempotencyKey: "order-123-confirmation",                  // optional
+	MaxRetries:     3,                                         // optional
 })
 
 // Or make the first attempt runnable no sooner than five minutes from now.
@@ -58,6 +59,25 @@ are rejected.
 `Add` rejects a job without a description, one that already has a worker, a
 negative fencing token or retry count, and one that does not start at zero
 attempts.
+
+`Job.Payload` is opaque application data carried with the job. xeyqor never
+interprets it, so the producer and handler choose the encoding; JSON is a
+common choice. A job without a payload reads back with zero length.
+
+```go
+func handle(ctx context.Context, job xeyqor.Job) error {
+	var email Email
+	if err := json.Unmarshal(job.Payload, &email); err != nil {
+		return err
+	}
+	return sendEmail(ctx, email)
+}
+```
+
+A payload is input to the handler, not a result. The handler still returns only
+an error, and xeyqor does not store a return value. A payload does not
+participate in idempotency: the key decides, and a duplicate returns the
+original job even when the new payload differs.
 
 Reusing an idempotency key returns the original job ID instead of enqueuing a
 duplicate. Keys expire after 24 hours, and are deleted when a job is
@@ -337,7 +357,7 @@ touch several keys atomically.
 | `retry` | sorted set | Job ID → time the next attempt is due, in milliseconds. |
 | `completed` | list | Job IDs that finished successfully. |
 | `dead` | list | Job IDs that exhausted their retries. |
-| `job:<id>` | hash | Job fields: description, worker, fencing token, attempts, retries, status, idempotency key. |
+| `job:<id>` | hash | Job fields: description, payload, worker, fencing token, attempts, retries, status, timestamps, idempotency key. |
 | `idempotency:<key>` | string | Idempotency key → job ID. |
 
 The layout is an implementation detail, not a stable contract.
