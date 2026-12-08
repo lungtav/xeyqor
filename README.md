@@ -368,16 +368,26 @@ The layout is an implementation detail, not a stable contract.
 go test ./...
 ```
 
-Tests run against [`miniredis`](https://github.com/alicebob/miniredis), so no
+Unit tests run against [`miniredis`](https://github.com/alicebob/miniredis), so no
 Redis server is required. The race detector needs cgo:
 
 ```sh
 CGO_ENABLED=1 go test -race ./...
 ```
 
+A build-tagged suite exercises the same paths against a real Redis:
+
+```sh
+XEYQOR_REDIS_ADDR=localhost:6379 go test -tags integration -count=1 ./...
+```
+
+`XEYQOR_REDIS_ADDR` accepts a `host:port` address or a `redis://` URL. Each test
+uses a unique queue name and deletes only that queue's keys, so the suite can
+run against a shared database; it never flushes one. CI runs this suite against
+a Redis service container.
+
 ## Roadmap
 
-- Run the suite against a real Redis in CI (build-tagged integration test).
 - Add a runnable example application.
 - Publish benchmarks for claim and completion throughput.
 
