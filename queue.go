@@ -14,35 +14,43 @@ import (
 // ErrNotFound reports that a job does not exist.
 var ErrNotFound = errors.New("xeyqor: job not found")
 
+// Job is a unit of work carried by a queue. Description identifies the work and
+// Payload carries optional application data. The remaining fields are managed by
+// xeyqor and are populated when a job is read back.
 type Job struct {
-	ID          string `redis:"id"`
-	WorkerID    string `redis:"worker_id"`
-	Description string `redis:"description"`
+	ID          string `redis:"id"`          // assigned by xeyqor
+	WorkerID    string `redis:"worker_id"`   // assigned by xeyqor; empty unless running
+	Description string `redis:"description"` // required; identifies the work
 	// Payload is opaque application data carried with the job. Its encoding is
 	// up to the producer and handler; JSON is a common choice.
 	Payload        []byte `redis:"payload"`
-	FencingToken   int64  `redis:"fencing_token"`
-	MaxRetries     int64  `redis:"max_retries"` //maximum additional executions allowed after the initial execution.
-	Attempts       int64  `redis:"attempts"`
-	Status         string `redis:"status"`       // pending, scheduled, running, completed, or dead.
-	EnqueuedAt     int64  `redis:"enqueued_at"`  // Unix milliseconds.
-	ScheduledAt    int64  `redis:"scheduled_at"` // Unix milliseconds; when a delayed job becomes runnable.
-	CompletedAt    int64  `redis:"completed_at"` // Unix milliseconds.
-	DeadAt         int64  `redis:"dead_at"`      // Unix milliseconds.
-	IdempotencyKey string `redis:"idempotency_key"`
+	FencingToken   int64  `redis:"fencing_token"`   // assigned by xeyqor; guards ownership
+	MaxRetries     int64  `redis:"max_retries"`     // additional attempts after the first; 0 disables retries
+	Attempts       int64  `redis:"attempts"`        // assigned by xeyqor; number of claims
+	Status         string `redis:"status"`          // pending, scheduled, running, completed, or dead
+	EnqueuedAt     int64  `redis:"enqueued_at"`     // Unix milliseconds; assigned by xeyqor
+	ScheduledAt    int64  `redis:"scheduled_at"`    // Unix milliseconds; 0 unless scheduled
+	CompletedAt    int64  `redis:"completed_at"`    // Unix milliseconds; 0 unless completed
+	DeadAt         int64  `redis:"dead_at"`         // Unix milliseconds; 0 unless dead
+	IdempotencyKey string `redis:"idempotency_key"` // optional; collapses duplicate enqueues
 }
 
+// QueueConfig configures a Queue.
 type QueueConfig struct {
-	Name  string
-	Redis redis.UniversalClient
+	Name  string                // required; 1-64 characters from [A-Za-z0-9_-]
+	Redis redis.UniversalClient // required; used for every operation
 }
 
+// Queue enqueues jobs and exposes read-only inspection helpers. A worker that
+// consumes the queue must use the same Name.
 type Queue struct {
-	Name   string
-	Config QueueConfig
+	Name   string      // queue name
+	Config QueueConfig // configuration used to build the queue
 }
 
-var IDEMPOTENCY_KEY_TTL = time.Hour * 24
+// IDEMPOTENCY_KEY_TTL is how long an idempotency key remains valid. It applies
+// to new enqueues; changing it does not rewrite existing keys.
+var IDEMPOTENCY_KEY_TTL = 24 * time.Hour
 
 var enqueueScript = redis.NewScript(
 	`local pending = KEYS[1]
@@ -137,6 +145,7 @@ func validateQueueName(name string) error {
 	return nil
 }
 
+// NewQueue validates cfg, pings Redis, and returns a Queue.
 func NewQueue(ctx context.Context, cfg QueueConfig) (*Queue, error) {
 
 	if err := validateQueueName(cfg.Name); err != nil {
@@ -318,12 +327,12 @@ func (q *Queue) DeadJobs(ctx context.Context, limit, offset int64) ([]Job, error
 
 // Stats holds current queue depths by state.
 type Stats struct {
-	Pending   int64
-	Scheduled int64
-	Running   int64
-	Retry     int64
-	Completed int64
-	Dead      int64
+	Pending   int64 // jobs waiting to be claimed
+	Scheduled int64 // delayed jobs not yet promoted
+	Running   int64 // jobs claimed by workers
+	Retry     int64 // jobs waiting for a retry
+	Completed int64 // completed jobs still retained
+	Dead      int64 // dead-lettered jobs still retained
 }
 
 // Stats returns current queue depths by state.

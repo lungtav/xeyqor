@@ -13,11 +13,15 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// Handler processes one job. Returning nil marks the job complete; an error
+// retries or dead-letters it. A panic is treated as a handler error.
 type Handler func(ctx context.Context, job Job) error
 
+// JobError reports a failure tied to one job. It is delivered to
+// WorkerConfig.OnError and unwraps to the underlying error.
 type JobError struct {
-	JobID string
-	Err   error
+	JobID string // job the failure belongs to
+	Err   error  // underlying failure
 }
 
 func (e *JobError) Error() string {
@@ -54,7 +58,7 @@ func Permanent(err error) error {
 // job, such as a failed lease scan or retry promotion. Per-job recovery
 // failures are reported as JobError.
 type ReaperError struct {
-	Err error
+	Err error // underlying maintenance failure
 }
 
 func (e *ReaperError) Error() string {
@@ -67,21 +71,24 @@ func (e *ReaperError) Unwrap() error { return e.Err }
 type MetricKind string
 
 const (
+	// MetricCounter is a positive increment: add Value to a running total.
 	MetricCounter MetricKind = "counter"
-	MetricGauge   MetricKind = "gauge"
+	// MetricGauge is an absolute current value: store Value as-is.
+	MetricGauge MetricKind = "gauge"
 )
 
 // Metric is one observation reported to OnMetric. A counter is a positive
 // increment: add Value to the running total. A gauge is an absolute current
 // value: store Value as-is.
 type Metric struct {
-	Name  string
-	Kind  MetricKind
-	Value float64
+	Name  string     // metric name
+	Kind  MetricKind // counter or gauge
+	Value float64    // increment for counters; current value for gauges
 }
 
 // Metric names reported to OnMetric.
 const (
+	// Counters.
 	MetricJobsClaimed       = "jobs_claimed"
 	MetricJobsCompleted     = "jobs_completed"
 	MetricJobsRetried       = "jobs_retried"
@@ -95,6 +102,7 @@ const (
 	MetricJobsTimedOut      = "jobs_timed_out"
 	MetricJobsTimeoutStuck  = "jobs_timeout_stuck"
 
+	// Gauges.
 	MetricPendingJobs          = "pending_jobs"
 	MetricScheduledJobs        = "scheduled_jobs"
 	MetricRunningJobs          = "running_jobs"
@@ -106,12 +114,17 @@ const (
 	MetricOldestPendingSeconds = "oldest_pending_seconds"
 )
 
+// BackoffType selects how RetryPolicy spaces retries.
 type BackoffType string
 
 const (
-	BackoffNone        BackoffType = "none"
-	BackoffConstant    BackoffType = "constant"
-	BackoffLinear      BackoffType = "linear"
+	// BackoffNone retries immediately.
+	BackoffNone BackoffType = "none"
+	// BackoffConstant waits BaseDelayMs.
+	BackoffConstant BackoffType = "constant"
+	// BackoffLinear waits BaseDelayMs times the attempt number.
+	BackoffLinear BackoffType = "linear"
+	// BackoffExponential waits BaseDelayMs times 2^(attempt-1).
 	BackoffExponential BackoffType = "exponential"
 )
 
@@ -694,9 +707,10 @@ var cleanupScript = redis.NewScript(
 
 	return removed`)
 
+// Worker consumes jobs from one queue. Build it with NewWorker, then call Run.
 type Worker struct {
-	Name        string // must match the name of the queue its listening to
-	Concurrency int64  // how many jobs process runs at the same time
+	Name        string // required; must match the queue name
+	Concurrency int64  // max jobs in flight
 	// LeaseDuration is how long a claim stays valid before the reaper may
 	// recover it. 0 = 30s.
 	LeaseDuration time.Duration
@@ -720,11 +734,11 @@ type Worker struct {
 	// retention. Election is opt-in: a single worker gains nothing from it, and
 	// a stale lock can delay maintenance after a restart.
 	MaintenanceElection bool
-	Handler             Handler
-	OnError             func(error)  // optional; receives job and reaper failures; must not block
-	OnMetric            func(Metric) // optional; receives counters and gauges; must not block
-	Redis               redis.UniversalClient
-	Retry               RetryPolicy // optional backoff for failed jobs
+	Handler             Handler               // required; processes claimed jobs
+	OnError             func(error)           // optional; receives job and reaper failures; must not block
+	OnMetric            func(Metric)          // optional; receives counters and gauges; must not block
+	Redis               redis.UniversalClient // required
+	Retry               RetryPolicy           // optional backoff for failed jobs
 	// ReapInterval is how often expired leases are recovered; 0 = 10s.
 	ReapInterval  time.Duration
 	ReapBatchSize int // max expired jobs recovered per tick; 0 = 1000
@@ -734,9 +748,11 @@ type Worker struct {
 	DeadRetention      time.Duration
 }
 
+// WorkerConfig configures a Worker. Each field documents its zero-value
+// default.
 type WorkerConfig struct {
-	Name        string
-	Concurrency int64
+	Name        string // required; must match the queue name
+	Concurrency int64  // max jobs in flight; 0 means 1
 	// LeaseDuration is how long a claim stays valid before the reaper may
 	// recover it. 0 = 30s.
 	LeaseDuration time.Duration
@@ -760,11 +776,11 @@ type WorkerConfig struct {
 	// retention. Election is opt-in: a single worker gains nothing from it, and
 	// a stale lock can delay maintenance after a restart.
 	MaintenanceElection bool
-	Redis               redis.UniversalClient
-	Handler             Handler
-	OnError             func(error)  // optional; receives job and reaper failures; must not block
-	OnMetric            func(Metric) // optional; receives counters and gauges; must not block
-	Retry               RetryPolicy  // optional backoff for failed jobs
+	Redis               redis.UniversalClient // required
+	Handler             Handler               // required; processes claimed jobs
+	OnError             func(error)           // optional; receives job and reaper failures; must not block
+	OnMetric            func(Metric)          // optional; receives counters and gauges; must not block
+	Retry               RetryPolicy           // optional backoff for failed jobs
 	// ReapInterval is how often expired leases are recovered; 0 = 10s.
 	ReapInterval  time.Duration
 	ReapBatchSize int // max expired jobs recovered per tick; 0 = 1000
@@ -774,6 +790,8 @@ type WorkerConfig struct {
 	DeadRetention      time.Duration
 }
 
+// NewWorker validates cfg, applies defaults, and pings Redis. Handler is
+// required.
 func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
 
 	// confirm the redis client is provided
@@ -1603,6 +1621,8 @@ func (w *Worker) observeGauges(ctx context.Context) {
 	w.emit(MetricOldestPendingSeconds, MetricGauge, float64(age)/1000)
 }
 
+// Run claims and processes jobs until ctx is cancelled. It returns
+// context.Canceled after draining, or a worker-level error.
 func (w *Worker) Run(ctx context.Context) error {
 	if w.Handler == nil {
 		return errors.New("xeyqor: worker handler is required")
