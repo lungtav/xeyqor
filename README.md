@@ -3,8 +3,8 @@
 **xeyqor** is a Redis-backed job queue for Go. Every state transition is a single
 Lua script, so claiming, completion, retries, and crash recovery are atomic.
 
-> Early-stage. The API and the Redis layout will change; not ready for production
-> use.
+> Pre-1.0. The API and Redis key layout may change between minor versions; pin a
+> version and upgrade deliberately.
 
 ## Install
 
